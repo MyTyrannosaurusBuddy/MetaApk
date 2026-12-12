@@ -121,6 +121,10 @@
     <string name="status_plugin_loaded">✅ %1$s</string>
     <string name="status_plugin_error">❌ %1$s</string>
     <string name="status_plugin_runtime_error">❌ Plugin runtime error, fixing…</string>
+    <string name="status_switch_rollback">The app failed to start (%1$s) — returned to the previous app</string>
+    <string name="import_trust_title">Run shared code?</string>
+    <string name="import_trust_message">This app was shared by someone else and will run inside MetaApk (same process, no system isolation). A model security review was applied, but that is not a system sandbox — only run apps from sources you trust.</string>
+    <string name="import_trust_ok">I understand</string>
     <string name="toast_fill_required_fields">Please fill in Base URL and API Key</string>
     <string name="toast_primary_model_missing">Enter the primary model first</string>
     <string name="toast_backup_model_missing">Enter the backup model first</string>

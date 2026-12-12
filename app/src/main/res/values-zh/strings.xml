@@ -120,6 +120,10 @@
     <string name="status_plugin_loaded">✅ %1$s</string>
     <string name="status_plugin_error">❌ %1$s</string>
     <string name="status_plugin_runtime_error">❌ 插件运行出错，正在修正…</string>
+    <string name="status_switch_rollback">应用启动失败（%1$s）— 已回到上一个应用</string>
+    <string name="import_trust_title">运行分享的代码？</string>
+    <string name="import_trust_message">此应用来自他人分享，将在 MetaApk 内运行（同一进程，没有系统级隔离）。已进行模型安全审查，但这不是系统沙箱——请只运行你信任来源的应用。</string>
+    <string name="import_trust_ok">我已知晓</string>
     <string name="toast_fill_required_fields">请填写 Base URL 和 API Key</string>
     <string name="toast_azure_placeholder">请将 YOUR_RESOURCE 替换为你的 Azure 资源名。</string>
     <string name="toast_primary_model_missing">请先填写主模型</string>

@@ -169,7 +169,7 @@ public final class SecurityReview {
      * text and the compiled code are provably the same version. Over-budget
      * projects throw TooLargeException - they are REFUSED, never truncated.
      */
-    static CollectedSources collectSources(Workspace workspace) throws Exception {
+    public static CollectedSources collectSources(Workspace workspace) throws Exception {
         StringBuilder out = new StringBuilder();
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
         File srcDir = workspace.getSrcDir();
@@ -195,9 +195,9 @@ public final class SecurityReview {
     }
 
     /** The reviewed text and its binding hash. */
-    static final class CollectedSources {
-        final String content;
-        final String sha256;
+    public static final class CollectedSources {
+        public final String content;
+        public final String sha256;
 
         CollectedSources(String content, String sha256) {
             this.content = content;

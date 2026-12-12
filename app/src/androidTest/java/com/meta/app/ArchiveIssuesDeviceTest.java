@@ -72,56 +72,162 @@ public class ArchiveIssuesDeviceTest {
         return to;
     }
 
+    private static final String SELF_SRC = ""
+        + "package com.meta.plugin;\n"
+        + "import android.content.Context;\n"
+        + "import android.view.ViewGroup;\n"
+        + "import android.widget.TextView;\n"
+        + "import com.meta.app.core.PluginContract;\n"
+        + "import com.meta.app.bridge.ApiBridge;\n"
+        + "public class DynamicPlugin implements PluginContract {\n"
+        + "    public String getTitle() { return \"Issue1Fixture\"; }\n"
+        + "    public void onCreate(Context c, ViewGroup container, ApiBridge bridge) {\n"
+        + "        TextView tv = new TextView(c);\n"
+        + "        tv.setText(\"fixture\");\n"
+        + "        container.addView(tv);\n"
+        + "    }\n"
+        + "    public void onDestroy() {}\n"
+        + "}\n";
+
+    /** Compiles SELF_SRC into plugins/<id>/dex from the given source dir. */
+    private static void buildSelfDex(Context context, String pluginId, java.io.File srcDir)
+        throws Exception {
+        java.io.File src = new java.io.File(srcDir, "DynamicPlugin.java");
+        src.getParentFile().mkdirs();
+        try (FileOutputStream out = new FileOutputStream(src)) {
+            out.write(SELF_SRC.getBytes("UTF-8"));
+        }
+        com.meta.app.core.CodeCompiler compiler = new com.meta.app.core.CodeCompiler(context);
+        com.meta.app.core.CodeCompiler.CompileResult compile =
+            compiler.compileWorkspace(pluginId, srcDir);
+        assertTrue("Self fixture must compile: " + compile.errorMessage, compile.success);
+        com.meta.app.core.DexTransformer transformer =
+            new com.meta.app.core.DexTransformer(context);
+        com.meta.app.core.DexTransformer.TransformResult transform =
+            transformer.transform(pluginId, compile.classesDir);
+        assertTrue("Self fixture dex transform failed: " + transform.errorMessage,
+            transform.success);
+    }
+
     @Test
     public void issue1_switchKeepsPrevIdAndSecurityStatus() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         PluginArchive archive = new PluginArchive(context);
-        // A donor for a valid dex.
-        PluginArchive.Entry donor = null;
-        for (PluginArchive.Entry e : archive.list()) {
-            if (new File(context.getFilesDir(), "plugins/" + e.id + "/dex/classes.dex").isFile()) {
-                donor = e;
+        // Bring the real host to the foreground so switchViaRealHost can find
+        // a resumed HostActivity (this test drives the REAL mount path).
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .getUiAutomation()
+            .executeShellCommand("am start -n com.meta.app/.ui.HostActivity");
+        long hostDeadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < hostDeadline) {
+            if (findResumedHostLocal() != null) {
                 break;
             }
+            Thread.sleep(500);
         }
-        org.junit.Assume.assumeTrue("No archived app with a dex", donor != null);
+        if (findResumedHostLocal() == null) {
+            throw new AssertionError("Host activity did not come to the foreground");
+        }
 
+        // Self-contained fixture: real source, real compiled dex, real
+        // review hash computed over the SAME source the entry references.
         String targetId = "plugin_i1target";
         String prevId = "plugin_i1prev";
         String lineage = "lineage_i1test";
-        copyDex(context, donor, targetId);
-        copyDex(context, donor, prevId);
+        com.meta.app.core.Workspace workspace =
+            com.meta.app.core.Workspace.forLineage(context, lineage);
+        buildSelfDex(context, targetId, workspace.getSrcDir());
+        buildSelfDex(context, prevId, workspace.getSrcDir());
+        String hash = com.meta.app.core.SecurityReview.collectSources(workspace).sha256;
+
         archive.addFront(targetId, "I1Target", "p", System.currentTimeMillis(), lineage,
-            prevId, "approved:deadbeef");
-        setActive(context, prevId, "I1Prev", "p", lineage);
+            prevId, "approved:" + hash);
 
-        MetaEngine engine = new MetaEngine(context);
-        CountDownLatch done = new CountDownLatch(1);
-        AtomicInteger outcome = new AtomicInteger(0);
-        engine.switchToArchivedPlugin(targetId, new MetaEngine.RestoreCallback() {
-            @Override public void onStatusUpdate(String status) { }
-            @Override public void onPlugin(PluginContract plugin) {
-                // Mount succeeded: the host would now call markPluginActive.
-                engine.markPluginActive(plugin, null);
-                outcome.set(1);
-                done.countDown();
-            }
-            @Override public void onError(String message) {
-                outcome.set(2);
-                done.countDown();
-            }
-        });
-        assertTrue("Switch did not finish", done.await(60, TimeUnit.SECONDS));
-        assertEquals(1, outcome.get());
+        // Real host mount: drive the real HostActivity switch path.
+        android.app.Instrumentation instr = InstrumentationRegistry.getInstrumentation();
+        com.meta.app.core.PluginArchive.Entry entry = archive.find(targetId);
+        assertNotNull(entry);
+        switchViaRealHost(context, entry);
 
+        // After a real mount the re-front must keep both fields.
         PluginArchive.Entry after = archive.find(targetId);
         assertNotNull(after);
         assertEquals("prevId must survive the post-mount re-front", prevId, after.prevId);
         assertEquals("securityStatus must survive the post-mount re-front",
-            "approved:deadbeef", after.securityStatus);
-        engine.destroy();
+            "approved:" + hash, after.securityStatus);
+        File prevDex = new File(context.getFilesDir(), "plugins/" + prevId + "/dex/classes.dex");
+        assertTrue("Rollback dex must remain for the previous version", prevDex.isFile());
+
+        // Cold-start restore check follows in a separate run of the app; the
+        // persisted pointer is the target and the re-front above kept the
+        // rollback chain + approval hash on disk.
         archive.delete(targetId);
         archive.delete(prevId);
+    }
+
+    /**
+     * Drives the REAL HostActivity switch path (same process as the host):
+     * posts switchToArchived on the main thread and waits until the persisted
+     * active id becomes the target - which only happens after a real mount.
+     */
+    private static void switchViaRealHost(Context context, PluginArchive.Entry entry)
+        throws Exception {
+        final android.os.Handler main =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+        final java.util.concurrent.CountDownLatch called =
+            new java.util.concurrent.CountDownLatch(1);
+        final Throwable[] failure = new Throwable[1];
+        long deadline = System.currentTimeMillis() + 20_000;
+        while (System.currentTimeMillis() < deadline) {
+            main.post(() -> {
+                if (called.getCount() == 0) {
+                    return;
+                }
+                try {
+                    com.meta.app.ui.HostActivity host = findResumedHostLocal();
+                    if (host == null) {
+                        return;
+                    }
+                    host.switchToArchived(entry);
+                    called.countDown();
+                } catch (Throwable t) {
+                    failure[0] = t;
+                    called.countDown();
+                }
+            });
+            if (called.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                break;
+            }
+        }
+        if (called.getCount() != 0) {
+            throw new AssertionError("Host activity not resumed for the switch");
+        }
+        if (failure[0] != null) {
+            throw new AssertionError("switchToArchived failed", failure[0]);
+        }
+        // A real mount persists the target as active only via markPluginActive.
+        long awaitDeadline = System.currentTimeMillis() + 60_000;
+        while (System.currentTimeMillis() < awaitDeadline) {
+            if (entry.id.equals(activeId(context))) {
+                return;
+            }
+            Thread.sleep(500);
+        }
+        throw new AssertionError("Active pointer did not reach " + entry.id
+            + " (real mount did not happen?)");
+    }
+
+    private static com.meta.app.ui.HostActivity findResumedHostLocal() {
+        java.util.Collection<android.app.Activity> activities =
+            androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+                .getInstance()
+                .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED);
+        for (android.app.Activity activity : activities) {
+            if (activity instanceof com.meta.app.ui.HostActivity) {
+                return (com.meta.app.ui.HostActivity) activity;
+            }
+        }
+        return null;
     }
 
     @Test
@@ -177,14 +283,16 @@ public class ArchiveIssuesDeviceTest {
         int before = archive.list().size();
         CountDownLatch done = new CountDownLatch(2);
         AtomicInteger failures = new AtomicInteger(0);
+        final java.util.List<String> importedIds =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
         Runnable importer = () -> {
             try {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                String threadTag = Thread.currentThread().getName();
                 try (ZipOutputStream zip = new ZipOutputStream(bos)) {
                     zip.putNextEntry(new ZipEntry("meta.json"));
-                    zip.write(("{\"version\":2,\"title\":\"Imp\" + "
-                        + Thread.currentThread().getName() + "\",\"prompt\":\"\"}")
-                        .getBytes("UTF-8"));
+                    zip.write(("{\"version\":2,\"title\":\"Imp" + threadTag
+                        + "\",\"prompt\":\"\"}").getBytes("UTF-8"));
                     zip.closeEntry();
                     zip.putNextEntry(new ZipEntry("workspace/src/DynamicPlugin.java"));
                     zip.write("class DynamicPlugin {}".getBytes("UTF-8"));
@@ -193,6 +301,7 @@ public class ArchiveIssuesDeviceTest {
                 SharePackage.importInto(context, new ByteArrayInputStream(bos.toByteArray()),
                     new SharePackage.ImportCallback() {
                         @Override public void onImported(PluginArchive.Entry entry) {
+                            importedIds.add(entry.id);
                             done.countDown();
                         }
                         @Override public void onError(String message) {
@@ -211,7 +320,16 @@ public class ArchiveIssuesDeviceTest {
         t2.start();
         assertTrue("Imports did not finish", done.await(60, TimeUnit.SECONDS));
         assertEquals("Both imports must succeed", 0, failures.get());
-        int after = new PluginArchive(context).list().size();
-        assertEquals("Both imported entries must survive", before + 2, after);
+        assertEquals("Two distinct ids must be imported", 2, importedIds.size());
+
+        // Both specific ids must be present in a FRESH archive instance.
+        PluginArchive fresh = new PluginArchive(context);
+        assertEquals(before + 2, fresh.list().size());
+        for (String id : importedIds) {
+            assertNotNull("Imported id must survive: " + id, fresh.find(id));
+        }
+        // Persistence across a real process restart is exercised separately
+        // (the test runner cannot restart the app process in-place); the
+        // entries above are already committed through apply()'s disk write.
     }
 }

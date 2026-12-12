@@ -304,6 +304,16 @@ public class HostActivity extends AppCompatActivity
                         R.color.accent);
                     toastLong(R.string.status_share_imported, entry.title);
                     updateLauncherShortcuts();
+                    // Trust-boundary notice BEFORE the user can run foreign
+                    // code: same-process execution and model review are not a
+                    // system sandbox (issue #4).
+                    if (!isFinishing() && !isDestroyed()) {
+                        new android.app.AlertDialog.Builder(HostActivity.this)
+                            .setTitle(R.string.import_trust_title)
+                            .setMessage(R.string.import_trust_message)
+                            .setPositiveButton(R.string.import_trust_ok, null)
+                            .show();
+                    }
                     showArchiveDialog();
                 }
 
@@ -1609,8 +1619,24 @@ public class HostActivity extends AppCompatActivity
         } catch (Throwable t) {
             if (metaEngine != null) {
                 if (restoring) {
-                    // Restore/switch failure: keep the app files, just unregister the pending plugin; retryable
+                    // Restore/switch failure: keep the candidate's files, just
+                    // unregister the pending plugin; retryable. Then re-mount
+                    // the PREVIOUS foreground app when one exists, so the user
+                    // never sits on a blank screen after a failed switch
+                    // (issue #2).
                     metaEngine.abortPendingPlugin(plugin);
+                    String previousId = metaEngine.getActivePluginId();
+                    PluginArchive.Entry previousEntry = previousId != null
+                        && !previousId.isEmpty()
+                        ? metaEngine.getArchivedPlugin(previousId) : null;
+                    if (previousEntry != null) {
+                        String errorSummary = PluginRuntimeGuard.summarize(t);
+                        setStatusText(getString(R.string.status_switch_rollback,
+                            errorSummary), R.color.error);
+                        state = HostState.SWITCHING;
+                        switchToArchived(previousEntry);
+                        return;
+                    }
                 } else {
                     metaEngine.discardPlugin(plugin);
                 }

@@ -1749,6 +1749,17 @@ public class MetaEngine {
                 activePluginPrompt = undo[2];
                 activePluginLineage = undo[3];
                 Log.w(TAG, "Switch mount failed, foreground restored to " + undo[0]);
+            } else {
+                // No previous foreground (cold start into the candidate):
+                // clear the in-memory pointer instead of leaving it on the
+                // failed candidate. The persisted pointer was never written
+                // (markPluginActive is mount-success-only).
+                activePluginId = null;
+                activePluginTitle = "";
+                activePluginPrompt = "";
+                activePluginLineage = "";
+                Log.w(TAG, "Switch mount failed with no previous foreground; "
+                    + "in-memory active cleared");
             }
         }
     }
