@@ -27,6 +27,15 @@ public class PluginArchive {
     private static final String PREFS_NAME = "meta_plugin_archive";
     private static final String KEY_ENTRIES = "entries";
     private static final Type ENTRY_LIST_TYPE = new TypeToken<List<Entry>>() {}.getType();
+    /**
+     * CLASS-LEVEL lock, not per-instance: import threads each build their own
+     * PluginArchive over the SAME prefs file, and per-instance synchronized
+     * would let two read-modify-writes interleave and drop entries (issue #3).
+     * All read-modify-write paths take this lock; SharedPreferences.apply()
+     * updates the in-memory cache synchronously, so the next locked read sees
+     * the previous write within this process.
+     */
+    private static final Object ARCHIVE_LOCK = new Object();
 
     /** A single archive entry. */
     public static class Entry {
@@ -82,73 +91,87 @@ public class PluginArchive {
     }
 
     /** Returns all archive entries, newest first. */
-    public synchronized List<Entry> list() {
-        String json = prefs.getString(KEY_ENTRIES, null);
-        return parseEntries(json);
+    public List<Entry> list() {
+        synchronized (ARCHIVE_LOCK) {
+            String json = prefs.getString(KEY_ENTRIES, null);
+            return parseEntries(json);
+        }
     }
 
     /** Inserts a new entry at the front (newest first); an existing entry with the same id is removed first. */
-    public synchronized void addFront(String id, String title, String prompt, long timestamp,
-                                      String lineage) {
+    public void addFront(String id, String title, String prompt, long timestamp,
+                         String lineage) {
         addFront(id, title, prompt, timestamp, lineage, null);
     }
 
     /** Inserts a new entry carrying a hidden rollback pointer to a previous version. */
-    public synchronized void addFront(String id, String title, String prompt, long timestamp,
-                                      String lineage, String prevId) {
+    public void addFront(String id, String title, String prompt, long timestamp,
+                         String lineage, String prevId) {
         addFront(id, title, prompt, timestamp, lineage, prevId, null);
     }
 
     /** Inserts a new entry carrying rollback pointer and security review state. */
-    public synchronized void addFront(String id, String title, String prompt, long timestamp,
-                                      String lineage, String prevId, String securityStatus) {
-        List<Entry> entries = list();
-        addFrontEntry(entries, new Entry(id, title, prompt, timestamp, lineage, prevId,
-            securityStatus));
-        save(entries);
+    public void addFront(String id, String title, String prompt, long timestamp,
+                         String lineage, String prevId, String securityStatus) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            addFrontEntry(entries, new Entry(id, title, prompt, timestamp, lineage, prevId,
+                securityStatus));
+            save(entries);
+        }
     }
 
     /** Updates the security review state of an entry (pending -> approved). */
-    public synchronized void setSecurityStatus(String id, String status) {
-        List<Entry> entries = list();
-        Entry entry = findEntry(entries, id);
-        if (entry != null) {
-            entry.securityStatus = status;
-            save(entries);
+    public void setSecurityStatus(String id, String status) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            Entry entry = findEntry(entries, id);
+            if (entry != null) {
+                entry.securityStatus = status;
+                save(entries);
+            }
         }
     }
 
     /** Returns the entry with the given id, or null. */
-    public synchronized Entry find(String id) {
-        return findEntry(list(), id);
+    public Entry find(String id) {
+        synchronized (ARCHIVE_LOCK) {
+            return findEntry(list(), id);
+        }
     }
 
     /** Removes an entry and returns it. */
-    public synchronized Entry remove(String id) {
-        List<Entry> entries = list();
-        Entry removed = removeEntry(entries, id);
-        save(entries);
-        return removed;
+    public Entry remove(String id) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            Entry removed = removeEntry(entries, id);
+            save(entries);
+            return removed;
+        }
     }
 
     /** Deletes an entry (disk files are NOT cleaned up here; the caller is responsible). */
-    public synchronized boolean delete(String id) {
-        List<Entry> entries = list();
-        boolean removed = removeEntry(entries, id) != null;
-        if (removed) {
-            save(entries);
+    public boolean delete(String id) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            boolean removed = removeEntry(entries, id) != null;
+            if (removed) {
+                save(entries);
+            }
+            return removed;
         }
-        return removed;
     }
 
     /** Moves an entry up (delta&lt;0) or down (delta&gt;0). */
-    public synchronized boolean move(String id, int delta) {
-        List<Entry> entries = list();
-        boolean moved = moveEntry(entries, id, delta);
-        if (moved) {
-            save(entries);
+    public boolean move(String id, int delta) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            boolean moved = moveEntry(entries, id, delta);
+            if (moved) {
+                save(entries);
+            }
+            return moved;
         }
-        return moved;
     }
 
     // ---------- Pure logic (unit-testable) ----------

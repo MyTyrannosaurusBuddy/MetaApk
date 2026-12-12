@@ -1331,6 +1331,12 @@ public class MetaEngine {
     private final Object pluginStateLock = new Object();
     private final Map<PluginContract, String> pendingPluginIds = new IdentityHashMap<>();
     private final Map<PluginContract, String> pendingPluginLineages = new IdentityHashMap<>();
+    /**
+     * Pre-switch foreground snapshot per candidate plugin id, so a failed
+     * mount can undo the in-memory switch (issue #2): [id, title, prompt,
+     * lineage] of the app that was foreground before the switch.
+     */
+    private final Map<String, String[]> pendingSwitchUndo = new java.util.HashMap<>();
     /** Full info of the current foreground app (in-memory source of truth, kept in sync on switch/generate/restore). */
     private String activePluginId;
     private String activePluginTitle;
@@ -1630,6 +1636,8 @@ public class MetaEngine {
             if (pluginId == null) {
                 return;
             }
+            // Mount succeeded: the pre-switch undo snapshot is no longer needed.
+            pendingSwitchUndo.remove(pluginId);
             prevId = activePluginId;
             prevTitle = activePluginTitle;
             prevPrompt = activePluginPrompt;
@@ -1680,15 +1688,26 @@ public class MetaEngine {
             Log.i(TAG, "Feedback revision replaced previous version id=" + replacedId
                 + " (previous version kept as hidden rollback)");
         } else if (prevId != null && !prevId.equals(pluginId)) {
-            archive.addFront(prevId, prevTitle, prevPrompt, System.currentTimeMillis(), prevLineage);
+            // Re-fronting the previous app must keep ITS full metadata too
+            // (rollback chain + security status), like switchAfterLoad does.
+            PluginArchive.Entry prevEntry = archive.find(prevId);
+            archive.addFront(prevId, prevTitle, prevPrompt, System.currentTimeMillis(),
+                prevLineage,
+                prevEntry != null ? prevEntry.prevId : null,
+                prevEntry != null ? prevEntry.securityStatus : null);
             Log.i(TAG, "Archived previous plugin id=" + prevId
                 + " title=" + prevTitle + " prompt=" + prevPrompt);
         }
         // Library model: every app - including the active one - stays in the
         // archive list, so any app can be switched to or deleted at any time.
+        // A switch/restore re-fronts an entry that switchAfterLoad/restore
+        // already wrote with its FULL metadata: keep prevId and
+        // securityStatus instead of overwriting them with null (issue #1).
+        PluginArchive.Entry existing = archive.find(pluginId);
         archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
             System.currentTimeMillis(), activePluginLineage,
-            replaceInPlace ? replacedId : null);
+            replaceInPlace ? replacedId : (existing != null ? existing.prevId : null),
+            existing != null ? existing.securityStatus : null);
         // Same-prompt cache: only brand-new generations are recorded
         // (feedback revisions and archive switches are not new prompts).
         if (!replaceInPlace && userIntent != null && !userIntent.trim().isEmpty()) {
@@ -1718,8 +1737,19 @@ public class MetaEngine {
      */
     public void abortPendingPlugin(PluginContract plugin) {
         synchronized (pluginStateLock) {
-            pendingPluginIds.remove(plugin);
+            String pluginId = pendingPluginIds.remove(plugin);
             pendingPluginLineages.remove(plugin);
+            String[] undo = pluginId != null ? pendingSwitchUndo.remove(pluginId) : null;
+            if (undo != null && undo[0] != null && !undo[0].isEmpty()) {
+                // Mount failed: undo the in-memory switch. The persisted
+                // pointer still holds the old app (markPluginActive never ran
+                // for the failed candidate), so prefs need no rewrite.
+                activePluginId = undo[0];
+                activePluginTitle = undo[1];
+                activePluginPrompt = undo[2];
+                activePluginLineage = undo[3];
+                Log.w(TAG, "Switch mount failed, foreground restored to " + undo[0]);
+            }
         }
     }
 
@@ -2669,6 +2699,12 @@ public class MetaEngine {
                 Log.i(TAG, "Archived previous plugin id=" + curId
                     + " title=" + curTitle);
             }
+            // Remember the pre-switch foreground so a FAILED mount can undo
+            // the in-memory switch (the persisted pointer is only written by
+            // markPluginActive AFTER the host mounted the candidate, so the
+            // prefs still hold the old app on failure - issue #2).
+            pendingSwitchUndo.put(loadedId,
+                new String[] {curId, curTitle, curPrompt, curLineage});
             // The switch target takes over the foreground with its own title, prompt and lineage
             activePluginId = loadedId;
             activePluginTitle = entry.title;
@@ -2696,9 +2732,10 @@ public class MetaEngine {
                     entry.securityStatus);
             }
         }
-        synchronized (pluginStateLock) {
-            saveActivePluginFull(loadedId, entry.prompt, entry.title, activePluginLineage);
-        }
+        // NOTE: the active pointer is deliberately NOT persisted here. The
+        // host mounts the candidate AFTER this callback; a candidate that
+        // instantiates but fails onCreate() must not become the next launch's
+        // active app. markPluginActive (mount success) is the single writer.
         // Different app lineage: reset the feedback history
         clearFeedbackHistory();
         registerPendingPlugin(loadedPlugin, loadedId);

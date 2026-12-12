@@ -76,9 +76,22 @@ ActivityInjector ── plugin UI injected into the host
 
 Three key design points:
 
-- **Sandbox**: plugins run under a `SandboxClassLoader` that blocks dangerous host classes;
+- **ClassLoader filtering, not a system sandbox**: plugins run IN THE HOST PROCESS under a `SandboxClassLoader` that blocks dangerous host classes — a defensive mitigation, NOT an OS-level security boundary (see Security model below);
 - **Explicit components**: system callbacks (alarms, notifications) must use explicitly named components, adapted at compile time to the host's pre-declared stubs — things a dynamically compiled class can't do are handled underneath;
 - **Persistence**: the active app and the archive survive process death (SharedPreferences + on-disk dex); interrupted sessions resume in the same workspace.
+
+---
+
+## 🔒 Security model / trust boundary
+
+All generated apps execute inside the MetaApk host process (same Android UID, no OS-level isolation). The layered checks — source scanning (`CodeSanitizer`), bytecode scanning, the model security review of shared imports, and `SandboxClassLoader` filtering — are defense-in-depth mitigations. **They are not a substitute for Android's app sandbox.**
+
+Trust is therefore a prerequisite:
+
+- **Locally generated apps** run code written by the configured model under the user's own prompting — treated as trusted.
+- **Imported apps** (shared `.metaapk` packages) are third-party code: they receive a mandatory model security review and run with the same mitigations, but still within the host's UID. Executing untrusted third-party code with true system isolation (separate UID, minimal permissions, controlled IPC, host-side rendering) is a release gate for any future "run anyone's app" positioning.
+
+Do not describe the in-process restrictions as a sandbox to users.
 
 ---
 
