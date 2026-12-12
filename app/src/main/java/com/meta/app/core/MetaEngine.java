@@ -1631,13 +1631,14 @@ public class MetaEngine {
         String newLineage;
         boolean replaceInPlace;
         String replacedId;
+        boolean switchLineageChanged = false;
         synchronized (pluginStateLock) {
             pluginId = pendingPluginIds.remove(plugin);
             if (pluginId == null) {
                 return;
             }
             // Mount succeeded: the pre-switch undo snapshot is no longer needed.
-            pendingSwitchUndo.remove(pluginId);
+            String[] undo = pendingSwitchUndo.remove(pluginId);
             prevId = activePluginId;
             prevTitle = activePluginTitle;
             prevPrompt = activePluginPrompt;
@@ -1678,6 +1679,15 @@ public class MetaEngine {
             newLineage = resolvePluginLineage(pendingPluginLineages.remove(plugin),
                 activePluginLineage, pluginPrefs.getString(KEY_ACTIVE_PLUGIN_LINEAGE, ""));
             activePluginLineage = newLineage;
+            // A successful switch whose target lineage differs from the
+            // pre-switch foreground clears the feedback history AFTER the
+            // mount. A failed mount must not lose the old app's accumulated
+            // feedback: this used to run in switchAfterLoad, BEFORE the
+            // mount (issue #2 review round 3).
+            if (undo != null && undo[3] != null && !undo[3].isEmpty()
+                    && !undo[3].equals(activePluginLineage)) {
+                switchLineageChanged = true;
+            }
         }
         if (replaceInPlace) {
             // Keep the superseded version as a HIDDEN rollback: its files
@@ -1716,6 +1726,10 @@ public class MetaEngine {
         // A successful attach clears the lineage's self-heal budget.
         resetSelfHealBudget(newLineage);
         saveActivePluginFull(pluginId, activePluginPrompt, activePluginTitle, activePluginLineage);
+        if (switchLineageChanged) {
+            // Mount-succeeded-only clearing (see the lineage comparison above).
+            clearFeedbackHistory();
+        }
     }
 
     private boolean isArchived(String pluginId) {
@@ -2747,8 +2761,10 @@ public class MetaEngine {
         // host mounts the candidate AFTER this callback; a candidate that
         // instantiates but fails onCreate() must not become the next launch's
         // active app. markPluginActive (mount success) is the single writer.
-        // Different app lineage: reset the feedback history
-        clearFeedbackHistory();
+        // The feedback history is NOT cleared here either: the mount can
+        // still fail, and the old app must keep its accumulated feedback.
+        // A mount that succeeds with a DIFFERENT lineage clears it inside
+        // markPluginActive (issue #2 review round 3).
         registerPendingPlugin(loadedPlugin, loadedId);
         Log.i(TAG, "Switched to archived plugin: " + loadedId
             + " title: " + entry.title + (rollbackId != null ? " (rollback)" : ""));

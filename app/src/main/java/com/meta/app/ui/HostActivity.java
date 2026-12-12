@@ -102,6 +102,14 @@ public class HostActivity extends AppCompatActivity
     private enum HostState { IDLE, GENERATING, RESTORING, SWITCHING }
 
     private HostState state = HostState.IDLE;
+    /**
+     * One-shot guard for the failed-switch rollback: the first mount failure
+     * of a switch attempts ONE re-mount of the previous app; if that re-mount
+     * also fails, the catch drops through to the error UI instead of
+     * re-mounting itself forever (issue #2 review round 3). Cleared on the
+     * re-mount's success and on any switch load error.
+     */
+    private boolean switchRollbackAttempted;
     /** Whether the current app was swept into the archive animation at generation start (restored on failure/cancel). */
     private boolean pluginDetachedForGeneration;
     private boolean agentPreviewActive;
@@ -305,16 +313,22 @@ public class HostActivity extends AppCompatActivity
                     toastLong(R.string.status_share_imported, entry.title);
                     updateLauncherShortcuts();
                     // Trust-boundary notice BEFORE the user can run foreign
-                    // code: same-process execution and model review are not a
-                    // system sandbox (issue #4).
+                    // code: same-process execution and the model review are
+                    // not a system sandbox (issue #4). The archive dialog -
+                    // whose entries are the run buttons - opens only from the
+                    // acknowledge callback, so the notice cannot be covered by
+                    // a dialog opened in the same breath (review round 3).
                     if (!isFinishing() && !isDestroyed()) {
                         new android.app.AlertDialog.Builder(HostActivity.this)
                             .setTitle(R.string.import_trust_title)
                             .setMessage(R.string.import_trust_message)
-                            .setPositiveButton(R.string.import_trust_ok, null)
+                            .setCancelable(false)
+                            .setPositiveButton(R.string.import_trust_ok,
+                                (dialog, which) -> showArchiveDialog())
                             .show();
+                    } else {
+                        showArchiveDialog();
                     }
-                    showArchiveDialog();
                 }
 
                 @Override
@@ -1553,6 +1567,7 @@ public class HostActivity extends AppCompatActivity
 
             @Override
             public void onError(String message) {
+                switchRollbackAttempted = false;
                 state = HostState.IDLE;
                 progressBar.setVisibility(View.GONE);
                 setStatusText(message, R.color.error);
@@ -1615,6 +1630,14 @@ public class HostActivity extends AppCompatActivity
                 if (!restoring && retryCallback != null) {
                     metaEngine.clearPendingTask();
                 }
+                if (switchRollbackAttempted) {
+                    // The rollback re-mount actually succeeded: only now may
+                    // the UI claim "returned to the previous app" (review
+                    // round 3: never claim it before the mount completes).
+                    switchRollbackAttempted = false;
+                    setStatusText(getString(R.string.status_switch_rollback),
+                        R.color.success);
+                }
             }
         } catch (Throwable t) {
             if (metaEngine != null) {
@@ -1629,14 +1652,27 @@ public class HostActivity extends AppCompatActivity
                     PluginArchive.Entry previousEntry = previousId != null
                         && !previousId.isEmpty()
                         ? metaEngine.getArchivedPlugin(previousId) : null;
-                    if (previousEntry != null) {
+                    if (previousEntry != null && !switchRollbackAttempted
+                            && !isBusy()) {
+                        // First mount failure of this switch: attempt ONE
+                        // re-mount of the previous app. state is IDLE here
+                        // (attachPlugin cleared it before mounting), so
+                        // switchToArchived's own isBusy() guard lets it
+                        // through and sets SWITCHING itself - pre-setting
+                        // SWITCHING here would trip that guard and the
+                        // re-mount would be silently rejected (review round
+                        // 3 caught this exact bug).
+                        switchRollbackAttempted = true;
                         String errorSummary = PluginRuntimeGuard.summarize(t);
-                        setStatusText(getString(R.string.status_switch_rollback,
+                        setStatusText(getString(R.string.status_switch_failed,
                             errorSummary), R.color.error);
-                        state = HostState.SWITCHING;
                         switchToArchived(previousEntry);
                         return;
                     }
+                    // No previous app, the re-mount already failed once, or
+                    // the host is busy (e.g. a resumed generation): stop here
+                    // and show the real failure below instead of looping.
+                    switchRollbackAttempted = false;
                 } else {
                     metaEngine.discardPlugin(plugin);
                 }
