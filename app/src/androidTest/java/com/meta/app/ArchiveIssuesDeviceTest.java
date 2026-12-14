@@ -204,22 +204,30 @@ public class ArchiveIssuesDeviceTest {
             .executeShellCommand("am start -n com.meta.app/.ui.HostActivity");
     }
 
-    /** Brings the host up (or re-launches it after a finish) and waits for it. */
+    /**
+     * Brings the host up, finishing any already-resumed instance first so
+     * onCreate (and thus the restore of the test's seeded active state)
+     * really runs. The am start of a singleTask activity that is already
+     * alive would only deliver onNewIntent and skip the restore entirely.
+     */
     private static HostActivity bringUpHost() throws Exception {
+        HostActivity existing = resumedHost();
+        if (existing != null) {
+            onMain(existing::finish);
+            long deadline = System.currentTimeMillis() + 20_000;
+            while (System.currentTimeMillis() < deadline) {
+                if (resumedHost() == null) {
+                    break;
+                }
+                Thread.sleep(250);
+            }
+        }
         startHost();
         return waitForHost("after am start");
     }
 
     /** Activity cold-start equivalent: finish the host, relaunch it via shell. */
     private static HostActivity relaunchHost(HostActivity old) throws Exception {
-        onMain(old::finish);
-        long deadline = System.currentTimeMillis() + 20_000;
-        while (System.currentTimeMillis() < deadline) {
-            if (resumedHost() == null) {
-                break;
-            }
-            Thread.sleep(250);
-        }
         return bringUpHost();
     }
 
@@ -446,18 +454,43 @@ public class ArchiveIssuesDeviceTest {
         };
         Thread t1 = new Thread(importer, "A");
         Thread t2 = new Thread(importer, "B");
+        // A concurrent "host" writer hammers the SAME serialization point the
+        // host's archive writes go through (the class-level lock), so import
+        // and host writes race over the same prefs file on-device.
+        CountDownLatch writerDone = new CountDownLatch(1);
+        AtomicInteger writerFailures = new AtomicInteger(0);
+        final String scratchId = "plugin_i3scratch_" + System.currentTimeMillis();
+        Thread writer = new Thread(() -> {
+            try {
+                PluginArchive w = new PluginArchive(context);
+                for (int i = 0; i < 30; i++) {
+                    w.addFront(scratchId, "Scratch", "p", System.currentTimeMillis(),
+                        "lineage_i3scratch");
+                    w.remove(scratchId);
+                }
+            } catch (Exception e) {
+                writerFailures.incrementAndGet();
+            } finally {
+                writerDone.countDown();
+            }
+        }, "host-writer");
         t1.start();
         t2.start();
+        writer.start();
         assertTrue("Imports did not finish", done.await(60, TimeUnit.SECONDS));
+        assertTrue("Host writer did not finish", writerDone.await(60, TimeUnit.SECONDS));
         assertEquals("Both imports must succeed", 0, failures.get());
+        assertEquals("Host writer must not fail", 0, writerFailures.get());
         assertEquals("Two distinct ids must be imported", 2, importedIds.size());
 
-        // Both specific ids must be present in a FRESH archive instance.
+        // Both specific ids must be present in a FRESH archive instance, and
+        // the scratch entry must be fully gone (all writer ops serialized).
         PluginArchive fresh = new PluginArchive(context);
         assertEquals(before + 2, fresh.list().size());
         for (String id : importedIds) {
             assertNotNull("Imported id must survive: " + id, fresh.find(id));
         }
+        org.junit.Assert.assertNull("Scratch entry must not linger", fresh.find(scratchId));
         // Real process-restart persistence cannot run inside instrumentation
         // (it would kill the runner); it is verified on-device by shell:
         // force-stop the app, relaunch, and read the entries back.
