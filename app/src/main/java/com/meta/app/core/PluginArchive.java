@@ -269,12 +269,14 @@ public class PluginArchive {
 
     /**
      * Test-only probe for deterministic concurrency coverage: when set, it
-     * runs INSIDE the archive lock right before the actual write, so device
-     * tests can hold the lock and prove other writers are blocked at the
-     * same write boundary (issue #3 review round 5). Always null in
-     * production - no effect.
+     * runs INSIDE the archive lock right before the actual write and receives
+     * the writing thread plus the entry list about to be written, so device
+     * tests can identify WHICH write is committing, hold the lock for a
+     * designated write and prove another writer is blocked at the same
+     * boundary (issue #3 review rounds 5/6). Always null in production - no
+     * effect.
      */
-    public static volatile Runnable lockProbe;
+    public static volatile java.util.function.BiConsumer<Thread, List<Entry>> lockProbe;
 
     private void save(List<Entry> entries) {
         // apply(), not commit(): the archive list is the only data structure
@@ -282,9 +284,9 @@ public class PluginArchive {
         // (switch/generate/delete). The active-plugin and pending-task prefs
         // keep commit() because crash consistency matters there; an archive
         // entry at most becomes an orphaned dir that the next launch sweeps.
-        Runnable probe = lockProbe;
+        java.util.function.BiConsumer<Thread, List<Entry>> probe = lockProbe;
         if (probe != null) {
-            probe.run();
+            probe.accept(Thread.currentThread(), entries);
         }
         prefs.edit()
             .putString(KEY_ENTRIES, serializeEntries(entries))

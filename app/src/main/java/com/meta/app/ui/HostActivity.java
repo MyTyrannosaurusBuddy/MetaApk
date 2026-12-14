@@ -1638,6 +1638,35 @@ public class HostActivity extends AppCompatActivity
         });
     }
 
+    /**
+     * Test seam (device tests only): delivers an already-built feedback
+     * revision through the normal attach path - the generation callback does
+     * the same after an agent session finishes. Production never calls this.
+     */
+    public void deliverRevisionForTest(final PluginContract plugin, final String pluginId,
+                                       final String lineage, final String replacingId) {
+        if (metaEngine == null) {
+            return;
+        }
+        metaEngine.deliverRevisionForTest(plugin, pluginId, lineage, replacingId,
+            new MetaEngine.RestoreCallback() {
+                @Override
+                public void onStatusUpdate(String status) {
+                    setStatusText(status, R.color.accent);
+                }
+
+                @Override
+                public void onPlugin(PluginContract delivered) {
+                    attachPlugin(delivered, null, false);
+                }
+
+                @Override
+                public void onError(String message) {
+                    setStatusText(message, R.color.error);
+                }
+            });
+    }
+
     private void attachPlugin(PluginContract plugin, MetaEngine.Callback retryCallback,
                               boolean restoring) {
         progressBar.setVisibility(View.GONE);
