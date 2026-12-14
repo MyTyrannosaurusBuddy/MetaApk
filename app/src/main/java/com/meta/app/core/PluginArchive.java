@@ -59,6 +59,14 @@ public class PluginArchive {
          * was compiled locally afterwards.
          */
         public String securityStatus;
+        /**
+         * Human trust acknowledgement for externally shared apps: the user saw
+         * the same-process/no-system-isolation notice and confirmed running it
+         * (issue #4). Local apps are trusted by default; imported apps only
+         * become trusted once the user acknowledges. No runnable entry
+         * (shortcut / launch path) is published for an un-acknowledged import.
+         */
+        public boolean trusted;
 
         public Entry() {}
 
@@ -115,8 +123,16 @@ public class PluginArchive {
                          String lineage, String prevId, String securityStatus) {
         synchronized (ARCHIVE_LOCK) {
             List<Entry> entries = list();
-            addFrontEntry(entries, new Entry(id, title, prompt, timestamp, lineage, prevId,
-                securityStatus));
+            Entry created = new Entry(id, title, prompt, timestamp, lineage, prevId,
+                securityStatus);
+            // Local apps (no security status) are trusted by default; imported
+            // apps start un-acknowledged. Re-fronting must preserve an already
+            // acknowledged flag instead of recomputing it (issue #4).
+            Entry previous = findEntry(entries, id);
+            created.trusted = previous != null
+                ? previous.trusted
+                : (securityStatus == null || securityStatus.isEmpty());
+            addFrontEntry(entries, created);
             save(entries);
         }
     }
@@ -128,6 +144,18 @@ public class PluginArchive {
             Entry entry = findEntry(entries, id);
             if (entry != null) {
                 entry.securityStatus = status;
+                save(entries);
+            }
+        }
+    }
+
+    /** Records the user's trust acknowledgement for an imported app (issue #4). */
+    public void setTrusted(String id, boolean trusted) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            Entry entry = findEntry(entries, id);
+            if (entry != null) {
+                entry.trusted = trusted;
                 save(entries);
             }
         }

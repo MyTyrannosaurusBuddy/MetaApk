@@ -1334,7 +1334,9 @@ public class MetaEngine {
     /**
      * Pre-switch foreground snapshot per candidate plugin id, so a failed
      * mount can undo the in-memory switch (issue #2): [id, title, prompt,
-     * lineage] of the app that was foreground before the switch.
+     * lineage] of the app that was foreground before the switch, plus the
+     * DEFERRED rollback commit [failedEntryId, failedEntrySecurityStatus]
+     * applied by markPluginActive only when the rollback version mounts.
      */
     private final Map<String, String[]> pendingSwitchUndo = new java.util.HashMap<>();
     /** Full info of the current foreground app (in-memory source of truth, kept in sync on switch/generate/restore). */
@@ -1632,6 +1634,8 @@ public class MetaEngine {
         boolean replaceInPlace;
         String replacedId;
         boolean switchLineageChanged = false;
+        String rollbackRemovedId = null;
+        String rollbackSecurity = null;
         synchronized (pluginStateLock) {
             pluginId = pendingPluginIds.remove(plugin);
             if (pluginId == null) {
@@ -1639,6 +1643,13 @@ public class MetaEngine {
             }
             // Mount succeeded: the pre-switch undo snapshot is no longer needed.
             String[] undo = pendingSwitchUndo.remove(pluginId);
+            if (undo != null) {
+                // Deferred rollback commit (issue #2 review round 4): the
+                // mount of the rollback version succeeded, so NOW the failed
+                // current entry may be dropped and its security state kept.
+                rollbackRemovedId = undo[4];
+                rollbackSecurity = undo[5];
+            }
             prevId = activePluginId;
             prevTitle = activePluginTitle;
             prevPrompt = activePluginPrompt;
@@ -1713,11 +1724,24 @@ public class MetaEngine {
         // A switch/restore re-fronts an entry that switchAfterLoad/restore
         // already wrote with its FULL metadata: keep prevId and
         // securityStatus instead of overwriting them with null (issue #1).
-        PluginArchive.Entry existing = archive.find(pluginId);
-        archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
-            System.currentTimeMillis(), activePluginLineage,
-            replaceInPlace ? replacedId : (existing != null ? existing.prevId : null),
-            existing != null ? existing.securityStatus : null);
+        if (rollbackRemovedId != null && !rollbackRemovedId.isEmpty()) {
+            // Rollback mount SUCCEEDED: drop the failed current version and
+            // write the restored version as the entry's current id, keeping
+            // the failed entry's security state. One level of rollback - the
+            // restored version itself carries no further pointer.
+            archive.remove(rollbackRemovedId);
+            archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
+                System.currentTimeMillis(), activePluginLineage, null,
+                rollbackSecurity);
+            Log.i(TAG, "Rollback committed: removed " + rollbackRemovedId
+                + ", current is now " + pluginId);
+        } else {
+            PluginArchive.Entry existing = archive.find(pluginId);
+            archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
+                System.currentTimeMillis(), activePluginLineage,
+                replaceInPlace ? replacedId : (existing != null ? existing.prevId : null),
+                existing != null ? existing.securityStatus : null);
+        }
         // Same-prompt cache: only brand-new generations are recorded
         // (feedback revisions and archive switches are not new prompts).
         if (!replaceInPlace && userIntent != null && !userIntent.trim().isEmpty()) {
@@ -2482,6 +2506,13 @@ public class MetaEngine {
         return pluginId == null ? null : archive.find(pluginId);
     }
 
+    /** Records the user's trust acknowledgement for an imported app (issue #4). */
+    public void markEntryTrusted(String pluginId) {
+        if (pluginId != null && !pluginId.isEmpty()) {
+            archive.setTrusted(pluginId, true);
+        }
+    }
+
     /**
      * Switches to an archived app: after a successful load the swap happens in place -
      * the current active app goes into the archive, and the selected one becomes active.
@@ -2727,9 +2758,15 @@ public class MetaEngine {
             // Remember the pre-switch foreground so a FAILED mount can undo
             // the in-memory switch (the persisted pointer is only written by
             // markPluginActive AFTER the host mounted the candidate, so the
-            // prefs still hold the old app on failure - issue #2).
+            // prefs still hold the old app on failure - issue #2). The last
+            // two slots carry the DEFERRED rollback commit: which entry to
+            // drop and which security status to keep once the rollback
+            // version actually mounts (review round 4: the archive must stay
+            // untouched when the mount fails).
             pendingSwitchUndo.put(loadedId,
-                new String[] {curId, curTitle, curPrompt, curLineage});
+                new String[] {curId, curTitle, curPrompt, curLineage,
+                    rollbackId != null ? entryId : null,
+                    rollbackId != null ? entry.securityStatus : null});
             // The switch target takes over the foreground with its own title, prompt and lineage
             activePluginId = loadedId;
             activePluginTitle = entry.title;
@@ -2744,10 +2781,15 @@ public class MetaEngine {
                 // Rollback: the failed current version is dropped and the
                 // previous version becomes the entry's current id. One level
                 // of rollback is kept - the restored version itself has no
-                // further pointer.
-                archive.remove(entryId);
-                archive.addFront(loadedId, entry.title, entry.prompt,
-                    System.currentTimeMillis(), activePluginLineage, null);
+                // further pointer. NOTE: the archive is deliberately NOT
+                // mutated here any more - if the rollback version also fails
+                // to MOUNT, abortPendingPlugin would only roll back the
+                // in-memory state and the archive would keep pointing at the
+                // broken version. The remove+rewrite now happens in
+                // markPluginActive, i.e. only after a successful mount
+                // (issue #2 review round 4).
+                Log.i(TAG, "Rollback prepared: " + entryId + " -> " + loadedId
+                    + " (archive commit deferred to mount success)");
             } else {
                 // Keep the entry's security state across the re-fronting:
                 // an imported app that just passed review must stay approved

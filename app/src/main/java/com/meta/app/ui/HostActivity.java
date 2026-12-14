@@ -311,24 +311,13 @@ public class HostActivity extends AppCompatActivity
                     setStatusText(getString(R.string.status_share_imported, entry.title),
                         R.color.accent);
                     toastLong(R.string.status_share_imported, entry.title);
-                    updateLauncherShortcuts();
-                    // Trust-boundary notice BEFORE the user can run foreign
-                    // code: same-process execution and the model review are
-                    // not a system sandbox (issue #4). The archive dialog -
-                    // whose entries are the run buttons - opens only from the
-                    // acknowledge callback, so the notice cannot be covered by
-                    // a dialog opened in the same breath (review round 3).
-                    if (!isFinishing() && !isDestroyed()) {
-                        new android.app.AlertDialog.Builder(HostActivity.this)
-                            .setTitle(R.string.import_trust_title)
-                            .setMessage(R.string.import_trust_message)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.import_trust_ok,
-                                (dialog, which) -> showArchiveDialog())
-                            .show();
-                    } else {
-                        showArchiveDialog();
-                    }
+                    // No runnable entry may be published before the user
+                    // acknowledges the trust notice: launcher shortcuts are
+                    // only refreshed from the acknowledge callback
+                    // (markEntryTrusted). Previously updateLauncherShortcuts()
+                    // ran right here and exposed the un-acknowledged import as
+                    // a runnable shortcut (issue #4 review round 4).
+                    showTrustDialog(entry, () -> showArchiveDialog());
                 }
 
                 @Override
@@ -1463,9 +1452,15 @@ public class HostActivity extends AppCompatActivity
             java.util.List<PluginArchive.Entry> entries = metaEngine.getArchivedPlugins();
             java.util.List<android.content.pm.ShortcutInfo> shortcuts =
                 new java.util.ArrayList<>();
-            int count = Math.min(entries.size(), 4);
-            for (int i = 0; i < count; i++) {
-                PluginArchive.Entry entry = entries.get(i);
+            for (PluginArchive.Entry entry : entries) {
+                if (shortcuts.size() >= 4) {
+                    break;
+                }
+                // Never publish a runnable entry for an import the user has
+                // not acknowledged (issue #4 review round 4).
+                if (requiresTrustAck(entry)) {
+                    continue;
+                }
                 Intent intent = new Intent(this, HostActivity.class);
                 intent.setAction(Intent.ACTION_MAIN);
                 intent.putExtra(EXTRA_OPEN_PLUGIN_ID, entry.id);
@@ -1547,10 +1542,73 @@ public class HostActivity extends AppCompatActivity
      * Switches to an archived app: after a successful load the swap happens in place (current app goes into the archive).
      */
     @Override
-    public void switchToArchived(final PluginArchive.Entry entry) {        if (isBusy()) {
+    public void switchToArchived(final PluginArchive.Entry entry) {
+        if (isBusy()) {
             toast(R.string.status_busy);
             return;
         }
+        // Shared trust gate (issue #4 review round 4): EVERY launch path
+        // (archive dialog AND launcher shortcuts both land here) must show
+        // the same-process notice before an un-acknowledged imported app
+        // can run. No runnable entry exists before the acknowledgement.
+        if (entry != null && requiresTrustAck(entry)) {
+            // The acknowledge callback re-fetches the entry: the passed
+            // instance's trusted flag is stale, and re-entering with it
+            // would show the dialog again forever.
+            showTrustDialog(entry, () -> switchToArchivedRefreshed(entry.id));
+            return;
+        }
+        doSwitchToArchived(entry);
+    }
+
+    /** Re-fetches the entry after the trust acknowledgement and switches. */
+    private void switchToArchivedRefreshed(String pluginId) {
+        PluginArchive.Entry fresh = metaEngine != null
+            ? metaEngine.getArchivedPlugin(pluginId) : null;
+        if (fresh == null) {
+            setStatusText(getString(R.string.pin_app_missing), R.color.error);
+            return;
+        }
+        switchToArchived(fresh);
+    }
+
+    /** Whether an imported app still awaits the user's trust acknowledgement. */
+    private boolean requiresTrustAck(PluginArchive.Entry entry) {
+        return entry.securityStatus != null && !entry.securityStatus.isEmpty()
+            && !entry.trusted;
+    }
+
+    /**
+     * The same-process / no-system-isolation notice. Non-cancelable: the user
+     * must acknowledge before the archive dialog (import) or the switch
+     * (launch) continues. The acknowledgement is PERSISTED on the entry.
+     */
+    private void showTrustDialog(PluginArchive.Entry entry, Runnable onAcknowledged) {
+        if (isFinishing() || isDestroyed()) {
+            markEntryTrusted(entry.id);
+            onAcknowledged.run();
+            return;
+        }
+        new android.app.AlertDialog.Builder(HostActivity.this)
+            .setTitle(R.string.import_trust_title)
+            .setMessage(R.string.import_trust_message)
+            .setCancelable(false)
+            .setPositiveButton(R.string.import_trust_ok, (dialog, which) -> {
+                markEntryTrusted(entry.id);
+                onAcknowledged.run();
+            })
+            .show();
+    }
+
+    /** Persists the acknowledgement and refreshes the runnable shortcuts. */
+    private void markEntryTrusted(String pluginId) {
+        if (metaEngine != null) {
+            metaEngine.markEntryTrusted(pluginId);
+        }
+        updateLauncherShortcuts();
+    }
+
+    private void doSwitchToArchived(final PluginArchive.Entry entry) {
         state = HostState.SWITCHING;
         progressBar.setVisibility(View.VISIBLE);
         setStatusText(getString(R.string.archive_switching, entry.title), R.color.accent);

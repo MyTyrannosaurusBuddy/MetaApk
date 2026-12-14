@@ -70,27 +70,68 @@ public class ArchiveIssuesDeviceTest {
         + "public class DynamicPlugin implements PluginContract {\n"
         + "    public String getTitle() { return \"T:%MARKER%\"; }\n"
         + "    public void onCreate(Context c, ViewGroup container, ApiBridge bridge) {\n"
-        + "%BODY%"
+        + "        TextView tv = new TextView(c);\n"
+        + "        tv.setText(\"%MARKER%\");\n"
+        + "        container.addView(tv);\n"
+        + "        try {\n"
+        + "            java.io.FileOutputStream out = new java.io.FileOutputStream(\n"
+        + "                new java.io.File(c.getFilesDir(), \"%COUNTER%\"), true);\n"
+        + "            out.write((System.currentTimeMillis() + \"\\n\").getBytes(\"UTF-8\"));\n"
+        + "            out.close();\n"
+        + "        } catch (Exception ignored) {}\n"
+        + "%TAIL%"
         + "    }\n"
         + "    public void onDestroy() {}\n"
         + "}\n";
 
-    private static String okSrc(String marker) {
+    /**
+     * A mounting plugin that records every real onCreate in a counter file -
+     * the test reads it to prove actual (re-)mounts happened instead of
+     * relying on the marker alone (review round 4).
+     */
+    private static String okSrc(String marker, String counterFile) {
         return FIXTURE_SRC_TEMPLATE
             .replace("%MARKER%", marker)
-            .replace("%BODY%", "        TextView tv = new TextView(c);\n"
-                + "        tv.setText(\"" + marker + "\");\n"
-                + "        container.addView(tv);\n");
+            .replace("%COUNTER%", counterFile)
+            .replace("%TAIL%", "");
     }
 
-    /** A plugin that renders its marker and then throws: instantiable but not mountable. */
-    private static String boomSrc(String marker) {
+    /** A plugin that renders its marker, counts, then throws: loads but never mounts. */
+    private static String boomSrc(String marker, String counterFile) {
         return FIXTURE_SRC_TEMPLATE
             .replace("%MARKER%", marker)
-            .replace("%BODY%", "        TextView tv = new TextView(c);\n"
-                + "        tv.setText(\"" + marker + "\");\n"
-                + "        container.addView(tv);\n"
-                + "        throw new RuntimeException(\"fixture boom: " + marker + "\");\n");
+            .replace("%COUNTER%", counterFile)
+            .replace("%TAIL%",
+                "        throw new RuntimeException(\"fixture boom: " + marker + "\");\n");
+    }
+
+    /**
+     * Line count of a fixture counter file (0 when absent). The plugin runs
+     * under a lineage-scoped context, so its getFilesDir() resolves to
+     * files/plugin_data/&lt;lineage&gt;/ - the counter lands there, not in the
+     * host's filesDir root.
+     */
+    private static int counterValue(Context context, String lineage, String counterFile)
+        throws Exception {
+        File counter = new File(
+            new File(context.getFilesDir(), "plugin_data/" + lineage), counterFile);
+        if (!counter.isFile()) {
+            return 0;
+        }
+        int lines = 0;
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.FileReader(counter))) {
+            while (reader.readLine() != null) {
+                lines++;
+            }
+        }
+        return lines;
+    }
+
+    /** Deletes a fixture counter file under the lineage-scoped data dir. */
+    private static void deleteCounter(Context context, String lineage, String counterFile) {
+        new File(new File(context.getFilesDir(), "plugin_data/" + lineage), counterFile)
+            .delete();
     }
 
     /** Compiles source into the lineage workspace and dexes it under plugins/<id>/. */
@@ -209,6 +250,7 @@ public class ArchiveIssuesDeviceTest {
      * onCreate (and thus the restore of the test's seeded active state)
      * really runs. The am start of a singleTask activity that is already
      * alive would only deliver onNewIntent and skip the restore entirely.
+     * FAILS when the old instance does not actually exit (review round 4).
      */
     private static HostActivity bringUpHost() throws Exception {
         HostActivity existing = resumedHost();
@@ -221,14 +263,38 @@ public class ArchiveIssuesDeviceTest {
                 }
                 Thread.sleep(250);
             }
+            if (resumedHost() != null) {
+                throw new AssertionError("Old host instance did not exit after finish()");
+            }
         }
         startHost();
         return waitForHost("after am start");
     }
 
-    /** Activity cold-start equivalent: finish the host, relaunch it via shell. */
+    /**
+     * Activity cold-start equivalent: finishes the host and FAILS when the
+     * old instance does not exit or the relaunch yields the SAME instance
+     * (review round 4: previously any resumed instance satisfied the wait).
+     */
     private static HostActivity relaunchHost(HostActivity old) throws Exception {
-        return bringUpHost();
+        onMain(old::finish);
+        long deadline = System.currentTimeMillis() + 20_000;
+        while (System.currentTimeMillis() < deadline) {
+            HostActivity current = resumedHost();
+            if (current == null || current != old) {
+                break;
+            }
+            Thread.sleep(250);
+        }
+        if (resumedHost() == old) {
+            throw new AssertionError("Old host instance did not exit after finish()");
+        }
+        startHost();
+        HostActivity fresh = waitForHost("relaunch after finish");
+        if (fresh == old) {
+            throw new AssertionError("Relaunch produced the SAME host instance");
+        }
+        return fresh;
     }
 
     /** The marker text of the plugin's root view currently in the container; null when none. */
@@ -296,17 +362,25 @@ public class ArchiveIssuesDeviceTest {
         String prevId = "plugin_i1prev_" + suffix;
         String curLineage = "lineage_i1cur_" + suffix;
         String tgtLineage = "lineage_i1tgt_" + suffix;
+        String prevLineage = "lineage_i1prev_" + suffix;
         String curMarker = "I1CUR" + suffix;
         String tgtMarker = "I1TGT" + suffix;
+        // The previous VERSION must render a DIFFERENT marker than the current
+        // version: only then can a rollback be told apart from a re-mount of
+        // the same version (review round 4).
+        String prevMarker = "I1PREV" + suffix;
         try {
-            buildDex(context, curId, curLineage, okSrc(curMarker));
-            buildDex(context, tgtId, tgtLineage, okSrc(tgtMarker));
-            buildDex(context, prevId, tgtLineage, okSrc(tgtMarker));
+            buildDex(context, curId, curLineage, okSrc(curMarker, "i1_cur_counter"));
+            buildDex(context, tgtId, tgtLineage, okSrc(tgtMarker, "i1_tgt_counter"));
+            buildDex(context, prevId, prevLineage, okSrc(prevMarker, "i1_prev_counter"));
             String hash = SecurityReview.collectSources(
                 Workspace.forLineage(context, tgtLineage)).sha256;
 
             archive.addFront(tgtId, "I1Tgt", "p", System.currentTimeMillis(), tgtLineage,
                 prevId, "approved:" + hash);
+            // Models the import-time acknowledgement: the entry passed the
+            // trust notice before it became runnable (issue #4 gate).
+            archive.setTrusted(tgtId, true);
             archive.addFront(curId, "I1Cur", "p", System.currentTimeMillis(), curLineage);
             setActive(context, curId, "I1Cur", "p", curLineage);
             PluginArchive.Entry target = archive.find(tgtId);
@@ -320,6 +394,8 @@ public class ArchiveIssuesDeviceTest {
             final HostActivity switchHost = host;
             onMain(() -> switchHost.switchToArchived(target));
             waitForMarker(host, tgtMarker, 60_000);
+            waitFor(() -> counterValue(context, tgtLineage, "i1_tgt_counter") >= 1,
+                15_000, "target version really mounted (counter)");
             waitFor(() -> tgtId.equals(
                     activePrefs(context).getString("active_plugin_id", "")),
                 15_000, "persisted active becomes " + tgtId);
@@ -334,11 +410,14 @@ public class ArchiveIssuesDeviceTest {
                 new File(context.getFilesDir(),
                     "plugins/" + prevId + "/dex/classes.dex").isFile());
 
-            // COLD-START phase: relaunch the activity; the restore path
+            // COLD-START phase: relaunch the activity (strict: old instance
+            // must exit, the new instance must differ); the restore path
             // re-fronts the entry again and must STILL keep both fields.
             // The entry is deliberately kept until these assertions pass.
             HostActivity relaunched = relaunchHost(host);
             waitForMarker(relaunched, tgtMarker, 60_000);
+            waitFor(() -> counterValue(context, tgtLineage, "i1_tgt_counter") >= 2,
+                15_000, "target really re-mounted after the relaunch");
             waitFor(() -> {
                 PluginArchive.Entry e = archive.find(tgtId);
                 return e != null && prevId.equals(e.prevId)
@@ -346,8 +425,161 @@ public class ArchiveIssuesDeviceTest {
             }, 15_000, "prevId/approval preserved after the relaunch restore");
             assertEquals("Active pointer after relaunch",
                 tgtId, activePrefs(context).getString("active_plugin_id", ""));
+            // The rollback dex must still be there AFTER the restart too
+            // (review round 4: previously only checked before).
+            assertTrue("Rollback dex must remain after the relaunch",
+                new File(context.getFilesDir(),
+                    "plugins/" + prevId + "/dex/classes.dex").isFile());
         } finally {
             cleanup(context, tgtId, prevId, curId);
+            deleteCounter(context, curLineage, "i1_cur_counter");
+            deleteCounter(context, tgtLineage, "i1_tgt_counter");
+            deleteCounter(context, prevLineage, "i1_prev_counter");
+        }
+    }
+
+    // ---------- issue #2b: rollback SUCCESS commits only after the mount ----------
+
+    /**
+     * The automatic rollback (current version fails to LOAD -> previous
+     * version) with a WORKING previous version: the deferred archive commit
+     * (drop the failed current, write the restored version as current,
+     * keeping the security state) must apply after the mount succeeds - the
+     * UI must show the DIFFERENT version marker of the previous version.
+     */
+    @Test
+    public void issue2b_rollbackSuccessCommitsOnMount() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        String suffix = runSuffix();
+        String curId = "plugin_i2bcur_" + suffix;
+        String tgtId = "plugin_i2btgt_" + suffix;
+        String prevId = "plugin_i2bprev_" + suffix;
+        String curLineage = "lineage_i2bcur_" + suffix;
+        String tgtLineage = "lineage_i2btgt_" + suffix;
+        String prevLineage = "lineage_i2bprev_" + suffix;
+        String curMarker = "I2BCUR" + suffix;
+        String tgtMarker = "I2BTGT" + suffix;
+        String prevMarker = "I2BPREV" + suffix;
+        try {
+            buildDex(context, curId, curLineage, okSrc(curMarker, "i2b_cur_counter"));
+            buildDex(context, tgtId, tgtLineage, okSrc(tgtMarker, "i2b_tgt_counter"));
+            buildDex(context, prevId, prevLineage, okSrc(prevMarker, "i2b_prev_counter"));
+            String hash = SecurityReview.collectSources(
+                Workspace.forLineage(context, tgtLineage)).sha256;
+            // Corrupt the CURRENT version: delete its dex so the switch
+            // load-fails and rolls back to the previous version.
+            File tgtDex = new File(context.getFilesDir(),
+                "plugins/" + tgtId + "/dex/classes.dex");
+            assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
+            assertTrue("tgt dex deletion failed", tgtDex.delete());
+
+            archive.addFront(tgtId, "I2BTgt", "p", System.currentTimeMillis(), tgtLineage,
+                prevId, "approved:" + hash);
+            archive.setTrusted(tgtId, true);
+            archive.addFront(curId, "I2BCur", "p", System.currentTimeMillis(), curLineage);
+            setActive(context, curId, "I2BCur", "p", curLineage);
+            PluginArchive.Entry tgtEntry = archive.find(tgtId);
+            assertNotNull(tgtEntry);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, curMarker, 60_000);
+
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(tgtEntry));
+
+            // The rollback must mount the PREVIOUS version (DIFFERENT marker
+            // than the current version would have shown). It mounts under the
+            // ENTRY's lineage (the rollback version inherits it), so the
+            // counter lands in plugin_data/<tgtLineage>/.
+            waitForMarker(host, prevMarker, 60_000);
+            waitFor(() -> counterValue(context, tgtLineage, "i2b_prev_counter") >= 1,
+                15_000, "previous version really mounted");
+
+            // The deferred commit applied after the mount: the failed current
+            // entry is dropped and the restored version is the entry now,
+            // carrying NO further rollback pointer and KEEPING the failed
+            // entry's security state.
+            waitFor(() -> archive.find(tgtId) == null && archive.find(prevId) != null,
+                15_000, "archive committed the rollback");
+            PluginArchive.Entry prevEntry = archive.find(prevId);
+            assertNotNull(prevEntry);
+            org.junit.Assert.assertNull("Restored version carries no further pointer",
+                prevEntry.prevId);
+            assertEquals("Security state must survive the rollback",
+                "approved:" + hash, prevEntry.securityStatus);
+            assertEquals("Active pointer must be the restored version",
+                prevId, activePrefs(context).getString("active_plugin_id", ""));
+        } finally {
+            cleanup(context, tgtId, prevId, curId);
+            deleteCounter(context, curLineage, "i2b_cur_counter");
+            deleteCounter(context, tgtLineage, "i2b_tgt_counter");
+            deleteCounter(context, tgtLineage, "i2b_prev_counter");
+        }
+    }
+
+    // ---------- issue #2c: rollback whose OLD version also fails to mount ----------
+
+    /**
+     * The automatic rollback (current version fails to LOAD -> previous
+     * version) must not touch the archive until the previous version really
+     * MOUNTS. Here the previous version loads but throws in onCreate: the
+     * archive must stay untouched - the failed current entry keeps its
+     * prevId and the broken rollback version is NOT listed as the current
+     * entry (issue #2 review round 4; previously the remove+rewrite ran
+     * before the mount and survived the failure).
+     */
+    @Test
+    public void issue2c_rollbackMountFailureKeepsArchive() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        String suffix = runSuffix();
+        String curId = "plugin_i2ccur_" + suffix;
+        String tgtId = "plugin_i2ctgt_" + suffix;
+        String prevId = "plugin_i2cprev_" + suffix;
+        String curLineage = "lineage_i2ccur_" + suffix;
+        String tgtLineage = "lineage_i2ctgt_" + suffix;
+        String prevLineage = "lineage_i2cprev_" + suffix;
+        String curMarker = "I2CCUR" + suffix;
+        String prevCounter = "i2c_prev_counter";
+        try {
+            buildDex(context, curId, curLineage, okSrc(curMarker, "i2c_cur_counter"));
+            // tgt gets NO dex at all -> its load fails -> automatic rollback
+            // to prevId, whose dex loads but throws in onCreate.
+            buildDex(context, prevId, prevLineage,
+                boomSrc("I2CPREV" + suffix, prevCounter));
+            archive.addFront(tgtId, "I2CTgt", "p", System.currentTimeMillis(), tgtLineage,
+                prevId);
+            archive.addFront(curId, "I2CCur", "p", System.currentTimeMillis(), curLineage);
+            setActive(context, curId, "I2CCur", "p", curLineage);
+            PluginArchive.Entry tgtEntry = archive.find(tgtId);
+            assertNotNull(tgtEntry);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, curMarker, 60_000);
+
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(tgtEntry));
+
+            // The rollback version really mounted once and failed; the host
+            // then re-mounts the pre-switch foreground (cur). The rollback
+            // version mounts under the ENTRY's lineage (tgtLineage).
+            waitFor(() -> counterValue(context, tgtLineage, prevCounter) >= 1,
+                30_000, "rollback version really mounted (and failed)");
+            waitForMarker(host, curMarker, 60_000);
+
+            // The DEFERRED archive commit must not have happened.
+            PluginArchive.Entry after = archive.find(tgtId);
+            assertNotNull("Failed current entry must stay listed", after);
+            assertEquals("prevId must survive the failed rollback", prevId, after.prevId);
+            org.junit.Assert.assertNull("Rollback version must not become an entry",
+                archive.find(prevId));
+            assertEquals("Active pointer must stay on the pre-switch app",
+                curId, activePrefs(context).getString("active_plugin_id", ""));
+        } finally {
+            cleanup(context, tgtId, prevId, curId);
+            deleteCounter(context, curLineage, "i2c_cur_counter");
+            deleteCounter(context, tgtLineage, prevCounter);
         }
     }
 
@@ -368,10 +600,13 @@ public class ArchiveIssuesDeviceTest {
         String candMarker = "I2CAND" + suffix;
         String goodMarker = "I2GOOD" + suffix;
         String seed = "seed-feedback-" + suffix;
+        String oldCounter = "i2_old_counter";
+        String candCounter = "i2_cand_counter";
+        String goodCounter = "i2_good_counter";
         try {
-            buildDex(context, oldId, oldLineage, okSrc(oldMarker));
-            buildDex(context, candId, candLineage, boomSrc(candMarker));
-            buildDex(context, goodId, goodLineage, okSrc(goodMarker));
+            buildDex(context, oldId, oldLineage, okSrc(oldMarker, oldCounter));
+            buildDex(context, candId, candLineage, boomSrc(candMarker, candCounter));
+            buildDex(context, goodId, goodLineage, okSrc(goodMarker, goodCounter));
             archive.addFront(oldId, "I2Old", "p", System.currentTimeMillis(), oldLineage);
             archive.addFront(candId, "I2Cand", "p", System.currentTimeMillis(), candLineage);
             archive.addFront(goodId, "I2Good", "p", System.currentTimeMillis(), goodLineage);
@@ -384,11 +619,19 @@ public class ArchiveIssuesDeviceTest {
 
             HostActivity host = bringUpHost();
             waitForMarker(host, oldMarker, 60_000);
+            waitFor(() -> counterValue(context, oldLineage, oldCounter) == 1,
+                15_000, "old app mounted exactly once at start");
 
-            // Switch to the candidate that fails inside onCreate: the host
-            // must re-mount the OLD app (its UI really comes back).
+            // Switch to the candidate that fails inside onCreate. The old
+            // marker alone cannot prove the rollback (it was already on
+            // screen); the COUNTERS can: the candidate must have really
+            // executed onCreate (==1) and the old app must have been
+            // re-created by the rollback (==2) (review round 4).
             final HostActivity firstHost = host;
             onMain(() -> firstHost.switchToArchived(candEntry));
+            waitFor(() -> counterValue(context, candLineage, candCounter) == 1
+                    && counterValue(context, oldLineage, oldCounter) == 2,
+                30_000, "candidate failed AND old app re-mounted");
             waitForMarker(host, oldMarker, 60_000);
 
             // The failed candidate must NOT have been persisted as active.
@@ -398,27 +641,51 @@ public class ArchiveIssuesDeviceTest {
             assertTrue("Feedback history must survive the failed switch",
                 readFeedback(context).contains(seed));
 
-            // Activity cold-start equivalent: the relaunch must still restore
-            // the ORIGINAL app, not the failed candidate.
+            // Activity cold-start equivalent (strict: old instance exits, new
+            // instance differs): the relaunch must still restore the ORIGINAL
+            // app, not the failed candidate.
             HostActivity relaunched = relaunchHost(host);
             waitForMarker(relaunched, oldMarker, 60_000);
+            waitFor(() -> counterValue(context, oldLineage, oldCounter) == 3,
+                15_000, "original app re-mounted after the relaunch");
 
             // The host must not be stuck busy: another switch must work.
             final HostActivity secondHost = relaunched;
             onMain(() -> secondHost.switchToArchived(goodEntry));
             waitForMarker(relaunched, goodMarker, 60_000);
+            waitFor(() -> counterValue(context, goodLineage, goodCounter) == 1,
+                15_000, "second switch really mounted the good app");
         } finally {
             cleanup(context, candId, goodId, oldId);
+            deleteCounter(context, oldLineage, oldCounter);
+            deleteCounter(context, candLineage, candCounter);
+            deleteCounter(context, goodLineage, goodCounter);
         }
     }
 
-    // ---------- issue #3: parallel imports must both survive ----------
+    // ---------- issue #3: parallel imports + concurrent host writes ----------
 
     @Test
     public void issue3_parallelImportsBothSurvive() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         PluginArchive archive = new PluginArchive(context);
+        // Idempotency: drop import/host-marker residue from previous runs
+        // (the external harness deletes them after read-back).
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.title != null && (stale.title.equals("ImpA")
+                    || stale.title.equals("ImpB")
+                    || stale.title.equals("HostWriteMarker"))) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
         int before = archive.list().size();
+        // Start gate: the two import threads and the host-writer thread all
+        // release together into their write phase (review round 4: previously
+        // the threads were just started one after another with no guarantee
+        // of same-field contention).
+        final CountDownLatch gate = new CountDownLatch(1);
         CountDownLatch done = new CountDownLatch(2);
         AtomicInteger failures = new AtomicInteger(0);
         // A Set collapses duplicates: size 2 proves two DISTINCT ids survived.
@@ -435,6 +702,9 @@ public class ArchiveIssuesDeviceTest {
                     zip.putNextEntry(new ZipEntry("workspace/src/DynamicPlugin.java"));
                     zip.write("class DynamicPlugin {}".getBytes("UTF-8"));
                     zip.closeEntry();
+                }
+                if (!gate.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("gate timeout");
                 }
                 SharePackage.importInto(context, new ByteArrayInputStream(bos.toByteArray()),
                     new SharePackage.ImportCallback() {
@@ -454,19 +724,23 @@ public class ArchiveIssuesDeviceTest {
         };
         Thread t1 = new Thread(importer, "A");
         Thread t2 = new Thread(importer, "B");
-        // A concurrent "host" writer hammers the SAME serialization point the
-        // host's archive writes go through (the class-level lock), so import
-        // and host writes race over the same prefs file on-device.
+        // A concurrent "host" writer: released by the SAME gate, hammers the
+        // shared serialization point while the imports run, then LEAVES a
+        // host-write marker entry behind. No cleanup here: the two import ids
+        // AND the marker are read back by the external harness after a real
+        // process restart (PID change), then deleted through the app UI.
         CountDownLatch writerDone = new CountDownLatch(1);
         AtomicInteger writerFailures = new AtomicInteger(0);
-        final String scratchId = "plugin_i3scratch_" + System.currentTimeMillis();
+        final String markerId = "plugin_i3hostmark_" + System.currentTimeMillis();
         Thread writer = new Thread(() -> {
             try {
+                if (!gate.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("gate timeout");
+                }
                 PluginArchive w = new PluginArchive(context);
-                for (int i = 0; i < 30; i++) {
-                    w.addFront(scratchId, "Scratch", "p", System.currentTimeMillis(),
-                        "lineage_i3scratch");
-                    w.remove(scratchId);
+                for (int i = 0; i < 40; i++) {
+                    w.addFront(markerId, "HostWriteMarker", "p",
+                        System.currentTimeMillis(), "lineage_i3hostmark");
                 }
             } catch (Exception e) {
                 writerFailures.incrementAndGet();
@@ -477,27 +751,86 @@ public class ArchiveIssuesDeviceTest {
         t1.start();
         t2.start();
         writer.start();
-        assertTrue("Imports did not finish", done.await(60, TimeUnit.SECONDS));
-        assertTrue("Host writer did not finish", writerDone.await(60, TimeUnit.SECONDS));
+        gate.countDown();
+        assertTrue("Imports did not finish", done.await(90, TimeUnit.SECONDS));
+        assertTrue("Host writer did not finish", writerDone.await(90, TimeUnit.SECONDS));
         assertEquals("Both imports must succeed", 0, failures.get());
         assertEquals("Host writer must not fail", 0, writerFailures.get());
         assertEquals("Two distinct ids must be imported", 2, importedIds.size());
 
-        // Both specific ids must be present in a FRESH archive instance, and
-        // the scratch entry must be fully gone (all writer ops serialized).
+        // Both specific ids AND the host-write marker must be present in a
+        // FRESH archive instance (all writes serialized through one lock).
         PluginArchive fresh = new PluginArchive(context);
-        assertEquals(before + 2, fresh.list().size());
+        assertEquals(before + 3, fresh.list().size());
         for (String id : importedIds) {
             assertNotNull("Imported id must survive: " + id, fresh.find(id));
         }
-        org.junit.Assert.assertNull("Scratch entry must not linger", fresh.find(scratchId));
-        // Real process-restart persistence cannot run inside instrumentation
-        // (it would kill the runner); it is verified on-device by shell:
-        // force-stop the app, relaunch, and read the entries back.
-        try {
-            cleanup(context, importedIds.toArray(new String[0]));
-        } catch (Exception ignored) {
-            // Best-effort cleanup; the entries are harmless test residue.
+        assertNotNull("Host-write marker must survive", fresh.find(markerId));
+        // DELIBERATELY no cleanup: the external device harness (shell) reads
+        // the same ids back after am force-stop + am start with a different
+        // PID and then deletes them through the real archive UI.
+    }
+
+    // ---------- external-harness seed: PID-change cold start + version-differentiated rollback ----------
+
+    /**
+     * Seeds state for the EXTERNAL device harness and leaves it in place:
+     * active = tgt (approved hash + prevId chain, dex then REMOVED). On the
+     * next cold start (harness: force-stop + am start, PID must change) the
+     * restore path must roll back to prev, whose marker differs from tgt's -
+     * only a real rollback to the OLD VERSION can produce it. No cleanup here.
+     */
+    @Test
+    public void issue12_seedForExternalHarness() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        // Idempotency: drop seed residue from previous runs first, so the
+        // archive accumulates no stale triples.
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i12")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
         }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i12cur_" + suffix;
+        String tgtId = "plugin_i12tgt_" + suffix;
+        String prevId = "plugin_i12prev_" + suffix;
+        String curLineage = "lineage_i12cur_" + suffix;
+        String tgtLineage = "lineage_i12tgt_" + suffix;
+        String prevLineage = "lineage_i12prev_" + suffix;
+        String curMarker = "I12CUR" + suffix;
+        String tgtMarker = "I12TGT" + suffix;
+        String prevMarker = "I12PREV" + suffix;
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i12_cur_counter"));
+        buildDex(context, tgtId, tgtLineage, okSrc(tgtMarker, "i12_tgt_counter"));
+        buildDex(context, prevId, prevLineage, okSrc(prevMarker, "i12_prev_counter"));
+        String hash = SecurityReview.collectSources(
+            Workspace.forLineage(context, tgtLineage)).sha256;
+        archive.addFront(tgtId, "I12Tgt", "p", System.currentTimeMillis(), tgtLineage,
+            prevId, "approved:" + hash);
+        archive.setTrusted(tgtId, true);
+        archive.addFront(curId, "I12Cur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I12Cur", "p", curLineage);
+        PluginArchive.Entry tgt = archive.find(tgtId);
+        assertNotNull(tgt);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+        final HostActivity switchHost = host;
+        onMain(() -> switchHost.switchToArchived(tgt));
+        waitForMarker(host, tgtMarker, 60_000);
+        waitFor(() -> tgtId.equals(
+                activePrefs(context).getString("active_plugin_id", "")),
+            15_000, "persisted active = " + tgtId);
+
+        // Corrupt the CURRENT version: delete its dex. The next cold start
+        // must roll back to the previous version (different marker).
+        File tgtDex = new File(context.getFilesDir(),
+            "plugins/" + tgtId + "/dex/classes.dex");
+        assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
+        assertTrue("tgt dex deletion failed", tgtDex.delete());
+        // State left in place for the external harness; no cleanup here.
     }
 }
