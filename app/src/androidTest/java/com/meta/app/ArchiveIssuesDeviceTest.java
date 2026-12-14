@@ -342,6 +342,17 @@ public class ArchiveIssuesDeviceTest {
         throw new AssertionError("Timed out waiting for: " + what);
     }
 
+    /** Whether a thread is currently blocked inside PluginArchive.addFront. */
+    private static boolean blockedInAddFront(Thread thread) {
+        for (StackTraceElement el : thread.getStackTrace()) {
+            if (el.getClassName().contains("PluginArchive")
+                    && "addFront".equals(el.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void cleanup(Context context, String... ids) {
         MetaEngine engine = new MetaEngine(context);
         for (String id : ids) {
@@ -468,6 +479,13 @@ public class ArchiveIssuesDeviceTest {
             buildDex(context, prevId, prevLineage, okSrc(prevMarker, "i2b_prev_counter"));
             String hash = SecurityReview.collectSources(
                 Workspace.forLineage(context, tgtLineage)).sha256;
+            String prevHash = SecurityReview.collectSources(
+                Workspace.forLineage(context, prevLineage)).sha256;
+            // The previous version carries its OWN review record: it passed
+            // the review, it ran, and a newer build superseded it (so its
+            // sources are gone and its hash can no longer be re-verified).
+            new com.meta.app.core.VersionReviews(context)
+                .put(prevId, "approved:" + prevHash, true, true);
             // Corrupt the CURRENT version: delete its dex so the switch
             // load-fails and rolls back to the previous version.
             File tgtDex = new File(context.getFilesDir(),
@@ -499,25 +517,23 @@ public class ArchiveIssuesDeviceTest {
 
             // The deferred commit applied after the mount: the failed current
             // entry is dropped and the restored version is the entry now,
-            // carrying NO further rollback pointer and KEEPING the failed
-            // entry's security state.
+            // carrying NO further rollback pointer and ITS OWN review state.
             waitFor(() -> archive.find(tgtId) == null && archive.find(prevId) != null,
                 15_000, "archive committed the rollback");
             PluginArchive.Entry prevEntry = archive.find(prevId);
             assertNotNull(prevEntry);
             org.junit.Assert.assertNull("Restored version carries no further pointer",
                 prevEntry.prevId);
-            // The previous version's own approval cannot be verified: it must
-            // be "unverified" - recognisably imported, allowed to load, but
-            // never inheriting the current version's hash (issue #1 review
-            // rounds 5/6).
-            assertEquals("Restored imported version carries no verifiable approval",
-                "unverified", prevEntry.securityStatus);
+            // The restored version keeps its OWN approval - never the failed
+            // version's hash and never a derived status (issue #1 round 7).
+            assertEquals("Restored version keeps its own review state",
+                "approved:" + prevHash, prevEntry.securityStatus);
             assertTrue("User trust acknowledgement must carry over", prevEntry.trusted);
             assertEquals("Active pointer must be the restored version",
                 prevId, activePrefs(context).getString("active_plugin_id", ""));
         } finally {
             cleanup(context, tgtId, prevId, curId);
+            new com.meta.app.core.VersionReviews(context).remove(prevId);
             deleteCounter(context, curLineage, "i2b_cur_counter");
             deleteCounter(context, tgtLineage, "i2b_tgt_counter");
             deleteCounter(context, tgtLineage, "i2b_prev_counter");
@@ -689,28 +705,34 @@ public class ArchiveIssuesDeviceTest {
         }
         cleaner.destroy();
         int before = archive.list().size();
-        // Start gate: the two import threads and the host-writer thread all
-        // release together into their write phase (review round 4: previously
-        // the threads were just started one after another with no guarantee
-        // of same-field contention).
-        final CountDownLatch gate = new CountDownLatch(1);
+        // Two gates: import A is released first and its write HOLDS the
+        // archive lock; import B and the host writer are released only while
+        // A holds it, so their write attempts provably arrive DURING the hold
+        // (issue #3 review round 7).
+        final CountDownLatch gateA = new CountDownLatch(1);
+        final CountDownLatch gateB = new CountDownLatch(1);
         CountDownLatch done = new CountDownLatch(2);
         AtomicInteger failures = new AtomicInteger(0);
         // A Set collapses duplicates: size 2 proves two DISTINCT ids survived.
-        final Set<String> importedIds = java.util.Collections.synchronizedSet(new HashSet<String>());
-        Runnable importer = () -> {
+        final Set<String> importedIds =
+            java.util.Collections.synchronizedSet(new HashSet<String>());
+        final String markerId = "plugin_i3hostmark_" + System.currentTimeMillis();
+        // Identifiable writes: each import carries its OWN run-unique title.
+        final String titleA = "MetaApkTestImpA_" + suffix;
+        final String titleB = "MetaApkTestImpB_" + suffix;
+        java.util.function.Function<String, Runnable> importerFor = tag -> () -> {
             try {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                String threadTag = Thread.currentThread().getName();
                 try (ZipOutputStream zip = new ZipOutputStream(bos)) {
                     zip.putNextEntry(new ZipEntry("meta.json"));
-                    zip.write(("{\"version\":2,\"title\":\"MetaApkTestImp" + threadTag
+                    zip.write(("{\"version\":2,\"title\":\"MetaApkTestImp" + tag
                         + "_" + suffix + "\",\"prompt\":\"\"}").getBytes("UTF-8"));
                     zip.closeEntry();
                     zip.putNextEntry(new ZipEntry("workspace/src/DynamicPlugin.java"));
                     zip.write("class DynamicPlugin {}".getBytes("UTF-8"));
                     zip.closeEntry();
                 }
+                CountDownLatch gate = "A".equals(tag) ? gateA : gateB;
                 if (!gate.await(30, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("gate timeout");
                 }
@@ -730,24 +752,16 @@ public class ArchiveIssuesDeviceTest {
                 done.countDown();
             }
         };
-        Thread t1 = new Thread(importer, "A");
-        Thread t2 = new Thread(importer, "B");
-        // A concurrent "host" writer: released by the SAME gate, hammers the
-        // shared serialization point while the imports run, then LEAVES a
-        // host-write marker entry behind. No cleanup here: the two import ids
-        // AND the marker are read back by the external harness after a real
-        // process restart (PID change), then deleted through the app UI.
+        Thread t1 = new Thread(importerFor.apply("A"), "import-A");
+        Thread t2 = new Thread(importerFor.apply("B"), "import-B");
+        // A concurrent "host" writer: released while import A holds the lock,
+        // hammers the shared serialization point, then LEAVES a host-write
+        // marker entry behind for the external harness.
         CountDownLatch writerDone = new CountDownLatch(1);
         AtomicInteger writerFailures = new AtomicInteger(0);
-        final String markerId = "plugin_i3hostmark_" + System.currentTimeMillis();
-        // Identifiable writes: each import carries its OWN run-unique title,
-        // so the probe can tell the two import writes apart from each other
-        // and from the host write (issue #3 review round 6).
-        final String titleA = "MetaApkTestImpA_" + suffix;
-        final String titleB = "MetaApkTestImpB_" + suffix;
         final Thread writer = new Thread(() -> {
             try {
-                if (!gate.await(30, TimeUnit.SECONDS)) {
+                if (!gateB.await(30, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("gate timeout");
                 }
                 PluginArchive w = new PluginArchive(context);
@@ -761,18 +775,16 @@ public class ArchiveIssuesDeviceTest {
                 writerDone.countDown();
             }
         }, "host-writer");
-        // Deterministic contention AT THE WRITE BOUNDARY (review rounds 5/6):
-        // the probe runs INSIDE the archive lock right before the real write
-        // and can tell WHICH write it is (the write that introduces a title
-        // belongs to that import; the host thread is identified by identity).
-        // Import A's write HOLDS the lock until the test releases it, and the
-        // designated host-writer thread is started while the lock is held: it
-        // must end up BLOCKED inside PluginArchive.addFront. No fixed sleep
-        // windows, no "any blocked thread" guesswork.
+        // Deterministic contention AT THE WRITE BOUNDARY: the probe runs
+        // INSIDE the archive lock right before the real write, identifies the
+        // write (the write that introduces a title belongs to that import; the
+        // host thread by identity) and records thread -> role.
         final CountDownLatch holderInside = new CountDownLatch(1);
         final CountDownLatch releaseHolder = new CountDownLatch(1);
         final Set<String> observedRoles =
             java.util.Collections.synchronizedSet(new HashSet<String>());
+        final java.util.Map<Thread, String> roles =
+            new java.util.concurrent.ConcurrentHashMap<>();
         final java.util.concurrent.atomic.AtomicBoolean seenA =
             new java.util.concurrent.atomic.AtomicBoolean();
         final java.util.concurrent.atomic.AtomicBoolean seenB =
@@ -802,6 +814,7 @@ public class ArchiveIssuesDeviceTest {
             if ("other".equals(role)) {
                 return;
             }
+            roles.put(thread, role);
             observedRoles.add(role);
             if ("importA".equals(role) && holderInside.getCount() > 0) {
                 holderInside.countDown();
@@ -812,34 +825,46 @@ public class ArchiveIssuesDeviceTest {
                 }
             }
         };
+        final Thread[] bThread = new Thread[1];
         try {
             try {
                 t1.start();
-                t2.start();
-                gate.countDown();
+                gateA.countDown();
                 assertTrue("Import A never reached the archive write boundary",
                     holderInside.await(30, TimeUnit.SECONDS));
-                // Import A's write holds the archive lock right now.
+                // Import A's write holds the archive lock right now: release
+                // import B and the host writer INTO the hold.
+                t2.start();
                 writer.start();
-                boolean blockedInAddFront = false;
-                long deadline = System.currentTimeMillis() + 15_000;
-                while (System.currentTimeMillis() < deadline && !blockedInAddFront) {
-                    if (writer.getState() == Thread.State.BLOCKED) {
-                        for (StackTraceElement el : writer.getStackTrace()) {
-                            if (el.getClassName().contains("PluginArchive")
-                                    && "addFront".equals(el.getMethodName())) {
-                                blockedInAddFront = true;
+                gateB.countDown();
+                boolean hostBlocked = false;
+                boolean bBlocked = false;
+                long deadline = System.currentTimeMillis() + 20_000;
+                while (System.currentTimeMillis() < deadline && !(hostBlocked && bBlocked)) {
+                    if (!hostBlocked && writer.getState() == Thread.State.BLOCKED
+                            && blockedInAddFront(writer)) {
+                        hostBlocked = true;
+                    }
+                    if (!bBlocked) {
+                        for (Thread th : Thread.getAllStackTraces().keySet()) {
+                            if ("ShareImport".equals(th.getName())
+                                    && th.getState() == Thread.State.BLOCKED
+                                    && blockedInAddFront(th)) {
+                                bThread[0] = th;
+                                bBlocked = true;
                                 break;
                             }
                         }
                     }
-                    if (!blockedInAddFront) {
+                    if (!(hostBlocked && bBlocked)) {
                         Thread.sleep(100);
                     }
                 }
                 assertTrue("The designated host writer must be BLOCKED inside "
                     + "PluginArchive.addFront while import A holds the lock (state="
-                    + writer.getState() + ")", blockedInAddFront);
+                    + writer.getState() + ")", hostBlocked);
+                assertTrue("Import B's write thread must arrive DURING the hold and "
+                    + "be BLOCKED inside PluginArchive.addFront", bBlocked);
             } finally {
                 // Never leave the archive lock held.
                 releaseHolder.countDown();
@@ -852,13 +877,17 @@ public class ArchiveIssuesDeviceTest {
             assertEquals("Host writer must not fail", 0, writerFailures.get());
             assertEquals("Two distinct ids must be imported", 2, importedIds.size());
             // Two IDENTIFIABLE import writes plus the host write crossed the
-            // same boundary.
+            // same boundary, and the thread that was blocked during the hold
+            // is the one that wrote import B.
             assertTrue("Import A write must be observed at the boundary: " + observedRoles,
                 observedRoles.contains("importA"));
             assertTrue("Import B write must be observed at the boundary: " + observedRoles,
                 observedRoles.contains("importB"));
             assertTrue("Host write must be observed at the boundary: " + observedRoles,
                 observedRoles.contains("host"));
+            assertNotNull("Import B's write thread must have been identified", bThread[0]);
+            assertEquals("The thread blocked during the hold is import B's writer",
+                "importB", roles.get(bThread[0]));
         } finally {
             PluginArchive.lockProbe = null;
         }
@@ -913,6 +942,12 @@ public class ArchiveIssuesDeviceTest {
         buildDex(context, prevId, prevLineage, okSrc(prevMarker, "i12_prev_counter"));
         String hash = SecurityReview.collectSources(
             Workspace.forLineage(context, tgtLineage)).sha256;
+        String prevHash = SecurityReview.collectSources(
+            Workspace.forLineage(context, prevLineage)).sha256;
+        // The previous version carries its OWN record (passed review, ran,
+        // superseded by the current build).
+        new com.meta.app.core.VersionReviews(context)
+            .put(prevId, "approved:" + prevHash, true, true);
         archive.addFront(tgtId, "I12Tgt", "p", System.currentTimeMillis(), tgtLineage,
             prevId, "approved:" + hash);
         archive.setTrusted(tgtId, true);
@@ -1045,35 +1080,61 @@ public class ArchiveIssuesDeviceTest {
                 archive.find(oldId));
             assertEquals("The revision keeps the replaced version as rollback pointer",
                 oldId, revisedEntry.prevId);
-            assertEquals("Provenance stays imported, but no approval is inherited",
-                "unverified", revisedEntry.securityStatus);
+            // The new build has NO approval of its own: merely having been
+            // mounted does not satisfy the mandatory review promise, so it is
+            // registered "pending" (issue #1 review round 7).
+            assertEquals("A fresh revision carries no approval of its own",
+                "pending", revisedEntry.securityStatus);
             assertTrue("The user acknowledgement must carry over", revisedEntry.trusted);
+            com.meta.app.core.VersionReviews reviews =
+                new com.meta.app.core.VersionReviews(context);
+            com.meta.app.core.VersionReviews.Record oldRecord = reviews.get(oldId);
+            assertNotNull("The replaced version keeps its own record", oldRecord);
+            assertEquals("The replaced version keeps ITS OWN approval",
+                "approved:" + hash, oldRecord.status);
+            assertTrue("The replaced version is marked superseded", oldRecord.superseded);
 
-            // Relaunch: the revised version may load (unverified) and the
-            // metadata survives.
+            // Relaunch: the revised build must NOT be loaded from disk - it
+            // goes through the mandatory review first (the device gateway is
+            // unreachable, so the review fails and nothing mounts).
             HostActivity relaunched = relaunchHost(host);
-            waitForMarker(relaunched, newMarker, 60_000);
+            long deadline = System.currentTimeMillis() + 25_000;
+            while (System.currentTimeMillis() < deadline) {
+                if (newMarker.equals(containerMarker(relaunched))) {
+                    throw new AssertionError("The unapproved revision must not be "
+                        + "loaded from disk on a cold start");
+                }
+                Thread.sleep(500);
+            }
             PluginArchive.Entry afterRelaunch = archive.find(newId);
             assertNotNull(afterRelaunch);
-            assertEquals("unverified", afterRelaunch.securityStatus);
+            assertEquals("pending", afterRelaunch.securityStatus);
             assertTrue(afterRelaunch.trusted);
         } finally {
             cleanup(context, newId, oldId);
+            new com.meta.app.core.VersionReviews(context).remove(oldId);
+            new com.meta.app.core.VersionReviews(context).remove(newId);
             deleteCounter(context, lineage, "i1d_old_counter");
             deleteCounter(context, lineage, "i1d_new_counter");
         }
     }
 
-    // ---------- issue #5 seeds: interrupted rollback commit, repaired on the next start ----------
+    // ---------- issue #5 seeds: interrupted / failed rollback commit, repaired on the next start ----------
+
+    private static final int MODE_CRASH_AFTER_JOURNAL = 1;
+    private static final int MODE_CRASH_AFTER_ARCHIVE = 2;
+    private static final int MODE_JOURNAL_WRITE_FAILS = 3;
+    private static final int MODE_ARCHIVE_WRITE_FAILS = 4;
+    private static final int MODE_ACTIVE_WRITE_FAILS = 5;
 
     /**
-     * Shared setup for the two fault-injection seeds (issue #5): a real
-     * rollback mount whose commit is interrupted at the requested step. A
-     * process exit at that point leaves exactly this on-disk state, which the
-     * external harness then verifies is repaired on the next start (PID
-     * change) BEFORE the orphan sweep.
+     * Shared setup for the fault-injection seeds (issue #5): a real rollback
+     * mount whose commit is interrupted at a crash point or hits a failed
+     * write. The on-disk state is exactly what a process exit / write failure
+     * at that point leaves; the external harness then verifies the next start
+     * (PID change) repairs it BEFORE the orphan sweep.
      */
-    private void seedInterruptedRollback(int crashPoint, String tag) throws Exception {
+    private void seedRollbackCommit(int mode, String tag) throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         PluginArchive archive = new PluginArchive(context);
         MetaEngine cleaner = new MetaEngine(context);
@@ -1099,6 +1160,12 @@ public class ArchiveIssuesDeviceTest {
         buildDex(context, prevId, prevLineage, okSrc(prevMarker, prevCounter));
         String hash = SecurityReview.collectSources(
             Workspace.forLineage(context, tgtLineage)).sha256;
+        String prevHash = SecurityReview.collectSources(
+            Workspace.forLineage(context, prevLineage)).sha256;
+        // The rollback version carries its OWN review record (passed review,
+        // ran, superseded) - it is authorized to load on its own merits.
+        new com.meta.app.core.VersionReviews(context)
+            .put(prevId, "approved:" + prevHash, true, true);
         // Break the CURRENT version: no dex -> its load fails -> rollback.
         File tgtDex = new File(context.getFilesDir(),
             "plugins/" + tgtId + "/dex/classes.dex");
@@ -1116,8 +1183,13 @@ public class ArchiveIssuesDeviceTest {
         waitForMarker(host, curMarker, 60_000);
 
         // The rollback version really mounts; the commit is then interrupted
-        // at the requested step.
-        MetaEngine.rollbackCommitCrashPoint = crashPoint;
+        // or hits the injected write failure.
+        MetaEngine.rollbackCommitCrashPoint =
+            mode == MODE_CRASH_AFTER_JOURNAL ? MetaEngine.CRASH_AFTER_JOURNAL
+                : mode == MODE_CRASH_AFTER_ARCHIVE ? MetaEngine.CRASH_AFTER_ARCHIVE : 0;
+        MetaEngine.failJournalWriteForTest = mode == MODE_JOURNAL_WRITE_FAILS;
+        PluginArchive.failCommitRollbackForTest = mode == MODE_ARCHIVE_WRITE_FAILS;
+        MetaEngine.failActiveWriteForTest = mode == MODE_ACTIVE_WRITE_FAILS;
         try {
             final HostActivity switchHost = host;
             onMain(() -> switchHost.switchToArchived(tgtEntry));
@@ -1126,38 +1198,137 @@ public class ArchiveIssuesDeviceTest {
                 15_000, "rollback version really mounted");
         } finally {
             MetaEngine.rollbackCommitCrashPoint = 0;
+            MetaEngine.failJournalWriteForTest = false;
+            PluginArchive.failCommitRollbackForTest = false;
+            MetaEngine.failActiveWriteForTest = false;
         }
 
-        // Mid-state: the journal is durable, the archive is only partially
-        // rewritten and the active pointer still names the PRE-SWITCH app
-        // (a switch never persists the candidate before the mount).
+        // Mid-state per mode (the active pointer never names the candidate
+        // before the commit: a switch persists nothing before the mount).
         String journal = activePrefs(context).getString("pending_rollback_commit", null);
-        assertNotNull("The rollback journal must survive the interruption", journal);
-        assertTrue("Journal must name the restored version: " + journal,
-            journal.contains(prevId));
-        org.junit.Assert.assertNull("The failed current entry is already removed",
-            archive.find(tgtId));
+        PluginArchive.Entry tgtAfter = archive.find(tgtId);
+        PluginArchive.Entry prevAfter = archive.find(prevId);
         assertEquals("The active pointer must still name the pre-switch app",
             curId, activePrefs(context).getString("active_plugin_id", ""));
-        if (crashPoint == MetaEngine.CRASH_AFTER_REMOVE) {
-            org.junit.Assert.assertNull("The restored entry must not be listed yet",
-                archive.find(prevId));
+        if (mode == MODE_JOURNAL_WRITE_FAILS) {
+            org.junit.Assert.assertNull("No journal may exist", journal);
+            assertNotNull("The original entry must be untouched", tgtAfter);
+            assertEquals(prevId, tgtAfter.prevId);
+            org.junit.Assert.assertNull("The restored version must not be listed", prevAfter);
+        } else if (mode == MODE_CRASH_AFTER_JOURNAL || mode == MODE_ARCHIVE_WRITE_FAILS) {
+            assertNotNull("The journal must survive", journal);
+            assertTrue("Journal must name the restored version: " + journal,
+                journal.contains(prevId));
+            assertNotNull("The original entry must be untouched", tgtAfter);
+            assertEquals(prevId, tgtAfter.prevId);
+            org.junit.Assert.assertNull("The restored version must not be listed yet", prevAfter);
         } else {
-            PluginArchive.Entry partial = archive.find(prevId);
-            assertNotNull("The restored entry is already listed", partial);
-            assertTrue("Its acknowledgement is not applied yet", !partial.trusted);
+            // Crash / failure after the atomic archive write, before active.
+            assertNotNull("The journal must survive", journal);
+            org.junit.Assert.assertNull("The failed entry is already removed", tgtAfter);
+            assertNotNull("The restored entry is already listed", prevAfter);
+            assertEquals("It keeps its OWN review state",
+                "approved:" + prevHash, prevAfter.securityStatus);
+            assertTrue("Its acknowledgement is applied with the atomic write",
+                prevAfter.trusted);
         }
         // State left in place for the external harness: force-stop + am start
         // (PID change) must repair it BEFORE the orphan sweep.
     }
 
     @Test
-    public void issue5a_seedCrashAfterRemove() throws Exception {
-        seedInterruptedRollback(MetaEngine.CRASH_AFTER_REMOVE, "a");
+    public void issue5a_seedCrashAfterJournal() throws Exception {
+        seedRollbackCommit(MODE_CRASH_AFTER_JOURNAL, "a");
     }
 
     @Test
-    public void issue5b_seedCrashAfterAddBeforeActive() throws Exception {
-        seedInterruptedRollback(MetaEngine.CRASH_AFTER_ADD, "b");
+    public void issue5b_seedCrashAfterArchive() throws Exception {
+        seedRollbackCommit(MODE_CRASH_AFTER_ARCHIVE, "b");
+    }
+
+    @Test
+    public void issue5c_seedJournalWriteFails() throws Exception {
+        seedRollbackCommit(MODE_JOURNAL_WRITE_FAILS, "c");
+    }
+
+    @Test
+    public void issue5d_seedArchiveWriteFails() throws Exception {
+        seedRollbackCommit(MODE_ARCHIVE_WRITE_FAILS, "d");
+    }
+
+    @Test
+    public void issue5e_seedActiveWriteFails() throws Exception {
+        seedRollbackCommit(MODE_ACTIVE_WRITE_FAILS, "e");
+    }
+
+    // ---------- issue #1e: a rollback version without an approval of its own is refused ----------
+
+    /**
+     * "Current version approved, rollback version with no verifiable approval
+     * of its own" (issue #1 review round 7): the hidden previous version has
+     * NO review record, so it must not be authorized by the current entry's
+     * status. The fallback is refused, nothing of the rollback version runs
+     * and the persisted state stays untouched.
+     */
+    @Test
+    public void issue1e_rollbackWithoutOwnApprovalIsRefused() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        String suffix = runSuffix();
+        String curId = "plugin_i1ecur_" + suffix;
+        String tgtId = "plugin_i1etgt_" + suffix;
+        String prevId = "plugin_i1eprev_" + suffix;
+        String curLineage = "lineage_i1ecur_" + suffix;
+        String tgtLineage = "lineage_i1etgt_" + suffix;
+        String prevLineage = "lineage_i1eprev_" + suffix;
+        String curMarker = "I1ECUR" + suffix;
+        String prevMarker = "I1EPREV" + suffix;
+        String prevCounter = "i1e_prev_counter";
+        try {
+            buildDex(context, curId, curLineage, okSrc(curMarker, "i1e_cur_counter"));
+            buildDex(context, tgtId, tgtLineage,
+                okSrc("I1ETGT" + suffix, "i1e_tgt_counter"));
+            buildDex(context, prevId, prevLineage, okSrc(prevMarker, prevCounter));
+            String hash = SecurityReview.collectSources(
+                Workspace.forLineage(context, tgtLineage)).sha256;
+            // NO version record for prevId: this build has no approval of its
+            // own and may not borrow the current entry's.
+            new com.meta.app.core.VersionReviews(context).remove(prevId);
+            File tgtDex = new File(context.getFilesDir(),
+                "plugins/" + tgtId + "/dex/classes.dex");
+            assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
+            assertTrue("tgt dex deletion failed", tgtDex.delete());
+            archive.addFront(tgtId, "I1ETgt", "p", System.currentTimeMillis(), tgtLineage,
+                prevId, "approved:" + hash);
+            archive.setTrusted(tgtId, true);
+            archive.addFront(curId, "I1ECur", "p", System.currentTimeMillis(), curLineage);
+            setActive(context, curId, "I1ECur", "p", curLineage);
+            PluginArchive.Entry tgtEntry = archive.find(tgtId);
+            assertNotNull(tgtEntry);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, curMarker, 60_000);
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(tgtEntry));
+            // Give the failed switch time to settle.
+            Thread.sleep(8_000);
+
+            assertEquals("The rollback version must never run",
+                0, counterValue(context, tgtLineage, prevCounter));
+            assertEquals("The pre-switch app stays mounted",
+                curMarker, containerMarker(host));
+            PluginArchive.Entry after = archive.find(tgtId);
+            assertNotNull("The failed entry must stay listed", after);
+            assertEquals("Its rollback pointer must survive", prevId, after.prevId);
+            org.junit.Assert.assertNull("The rollback version must not become an entry",
+                archive.find(prevId));
+            assertEquals("Active pointer must stay on the pre-switch app",
+                curId, activePrefs(context).getString("active_plugin_id", ""));
+        } finally {
+            cleanup(context, tgtId, prevId, curId);
+            deleteCounter(context, curLineage, "i1e_cur_counter");
+            deleteCounter(context, tgtLineage, "i1e_tgt_counter");
+            deleteCounter(context, tgtLineage, prevCounter);
+        }
     }
 }

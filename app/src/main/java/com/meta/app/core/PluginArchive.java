@@ -278,6 +278,52 @@ public class PluginArchive {
      */
     public static volatile java.util.function.BiConsumer<Thread, List<Entry>> lockProbe;
 
+    /**
+     * Test-only: the next commitRollback reports a failure without writing
+     * (issue #5 round 7). Targeted on purpose - a generic "next save fails"
+     * hook would be consumed by the switch flow's other archive writes.
+     */
+    public static volatile boolean failCommitRollbackForTest;
+
+    /**
+     * Atomic, DURABLE rollback commit: drops the failed entry, writes the
+     * restored version as the entry with ITS OWN review state and applies the
+     * user's acknowledgement - all in ONE locked, synchronous write, so no
+     * intermediate archive state exists and the caller can rely on the result
+     * before it writes the active pointer (issue #5 review round 7).
+     *
+     * @return true when the write reached disk
+     */
+    public boolean commitRollback(String removedId, String restoredId, String title,
+                                  String prompt, long timestamp, String lineage,
+                                  String security, boolean trusted) {
+        synchronized (ARCHIVE_LOCK) {
+            List<Entry> entries = list();
+            if (removedId != null && !removedId.isEmpty() && !removedId.equals(restoredId)) {
+                removeEntry(entries, removedId);
+            }
+            Entry created = new Entry(restoredId, title, prompt, timestamp, lineage, null,
+                security);
+            created.trusted = trusted;
+            addFrontEntry(entries, created);
+            java.util.function.BiConsumer<Thread, List<Entry>> probe = lockProbe;
+            if (probe != null) {
+                probe.accept(Thread.currentThread(), entries);
+            }
+            if (failCommitRollbackForTest) {
+                failCommitRollbackForTest = false;
+                Log.e(TAG, "FAULT-INJECTION: rollback archive write failed");
+                return false;
+            }
+            boolean success = prefs.edit()
+                .putString(KEY_ENTRIES, serializeEntries(entries))
+                .commit();
+            Log.i(TAG, "Rollback archive committed removed=" + removedId
+                + " restored=" + restoredId + " success=" + success);
+            return success;
+        }
+    }
+
     private void save(List<Entry> entries) {
         // apply(), not commit(): the archive list is the only data structure
         // that grows without bound and gets serialized on the main thread

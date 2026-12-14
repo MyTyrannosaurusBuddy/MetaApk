@@ -47,13 +47,6 @@ public class MetaEngine {
     private static final String KEY_PENDING_TASK = "task";
     /** Imported code that has NEVER passed the model review: no load path may run it. */
     private static final String STATUS_PENDING = "pending";
-    /**
-     * A version that already RAN in-session - the rollback target of a
-     * previously running version, or an in-session revision of imported code
-     * - but carries NO verifiable approval bound to it. It may be loaded
-     * from disk; it is never treated as approved and never claims a hash.
-     */
-    private static final String STATUS_UNVERIFIED = "unverified";
 
     /**
      * Test-only fault injection for the rollback commit (issue #5): the
@@ -62,8 +55,10 @@ public class MetaEngine {
      */
     public static volatile int rollbackCommitCrashPoint;
     public static final int CRASH_AFTER_JOURNAL = 1;
-    public static final int CRASH_AFTER_REMOVE = 2;
-    public static final int CRASH_AFTER_ADD = 3;
+    public static final int CRASH_AFTER_ARCHIVE = 2;
+    /** Test-only: make the next journal / active-pointer write fail (issue #5 round 7). */
+    public static volatile boolean failJournalWriteForTest;
+    public static volatile boolean failActiveWriteForTest;
     private static final Pattern JAVA_CODE_PATTERN =
         Pattern.compile("<java_code>(.*?)</java_code>", Pattern.DOTALL);
     private static final Pattern JAVA_CODE_BLOCK_PATTERN =
@@ -1335,6 +1330,8 @@ public class MetaEngine {
     private final DexTransformer transformer;
     private final PluginLoader loader;
     private final PluginArchive archive;
+    /** Per-VERSION approval records (issue #1 review round 7). */
+    private final VersionReviews versionReviews;
     private final GenerationCache generationCache;
     private final ExecutorService executor;
     private final Handler mainHandler;
@@ -1356,9 +1353,10 @@ public class MetaEngine {
      * Pre-mount state for a pending candidate plugin, so a FAILED mount can
      * undo the in-memory switch/restore and a SUCCESSFUL rollback mount can
      * commit the archive change afterwards (issues #1/#2). The rollback
-     * fields carry the failed current entry's id, its security status and
-     * the user's trust acknowledgement - applied by markPluginActive only
-     * when the rollback version really mounts.
+     * fields carry the failed current entry's id and the user's trust
+     * acknowledgement - applied by markPluginActive only when the rollback
+     * version really mounts. The restored version's review state is read
+     * from its OWN record at commit time (issue #1 review round 7).
      */
     private static final class PendingUndo {
         final String prevId;
@@ -1366,17 +1364,15 @@ public class MetaEngine {
         final String prevPrompt;
         final String prevLineage;
         final String rollbackRemovedId;
-        final String rollbackSecurity;
         final boolean rollbackTrusted;
 
         PendingUndo(String prevId, String prevTitle, String prevPrompt, String prevLineage,
-                    String rollbackRemovedId, String rollbackSecurity, boolean rollbackTrusted) {
+                    String rollbackRemovedId, boolean rollbackTrusted) {
             this.prevId = prevId;
             this.prevTitle = prevTitle;
             this.prevPrompt = prevPrompt;
             this.prevLineage = prevLineage;
             this.rollbackRemovedId = rollbackRemovedId;
-            this.rollbackSecurity = rollbackSecurity;
             this.rollbackTrusted = rollbackTrusted;
         }
     }
@@ -1479,6 +1475,7 @@ public class MetaEngine {
         this.transformer = new DexTransformer(context);
         this.loader = new PluginLoader(context);
         this.archive = new PluginArchive(context);
+        this.versionReviews = new VersionReviews(context);
         this.executor = Executors.newSingleThreadExecutor();
         this.mainHandler = new Handler(Looper.getMainLooper());
         this.pluginPrefs = context.getSharedPreferences(ACTIVE_PLUGIN_PREFS, Context.MODE_PRIVATE);
@@ -1491,6 +1488,30 @@ public class MetaEngine {
         // mistake its files for orphans (issue #5).
         repairPendingRollback();
         sweepOrphanedData();
+        pruneVersionReviews();
+    }
+
+    /**
+     * Drops review records of builds that are neither listed (entry or hidden
+     * rollback), nor the active app, nor present on disk any more.
+     */
+    private void pruneVersionReviews() {
+        Set<String> keep = new HashSet<>();
+        for (PluginArchive.Entry entry : archive.list()) {
+            keep.add(entry.id);
+            if (entry.prevId != null && !entry.prevId.isEmpty()) {
+                keep.add(entry.prevId);
+            }
+        }
+        String activeId = pluginPrefs.getString(KEY_ACTIVE_PLUGIN_ID, "");
+        if (!activeId.isEmpty()) {
+            keep.add(activeId);
+        }
+        for (String id : versionReviews.ids()) {
+            if (!keep.contains(id) && !getPluginDexFile(id).exists()) {
+                versionReviews.remove(id);
+            }
+        }
     }
 
     /**
@@ -1692,7 +1713,6 @@ public class MetaEngine {
         boolean switchLineageChanged = false;
         boolean rollbackApplied = false;
         String rollbackRemovedId = null;
-        String rollbackSecurity = null;
         boolean rollbackTrusted = false;
         synchronized (pluginStateLock) {
             pluginId = pendingPluginIds.remove(plugin);
@@ -1705,11 +1725,11 @@ public class MetaEngine {
                     && !undo.rollbackRemovedId.isEmpty()) {
                 // Deferred rollback commit (issue #2 review round 4): the
                 // mount of the rollback version succeeded, so NOW the failed
-                // current entry may be dropped, its security state carried
-                // over and the user's trust acknowledgement preserved.
+                // current entry may be dropped and the user's trust
+                // acknowledgement preserved. The restored version's review
+                // state comes from its OWN record (issue #1 round 7).
                 rollbackApplied = true;
                 rollbackRemovedId = undo.rollbackRemovedId;
-                rollbackSecurity = undo.rollbackSecurity;
                 rollbackTrusted = undo.rollbackTrusted;
             }
             prevId = activePluginId;
@@ -1792,43 +1812,42 @@ public class MetaEngine {
         // securityStatus instead of overwriting them with null (issue #1).
         boolean journalOpen = false;
         if (rollbackApplied) {
-            // Rollback mount SUCCEEDED. The commit is journalled durably
-            // FIRST and cleared only after the active pointer is written, so
-            // a process exit anywhere in between is replayed on the next
-            // start (issue #5). The restored version cannot carry a
-            // verifiable approval of its own, so an imported app becomes
-            // "unverified" (never inheriting the failed version hash) and the
-            // user trust acknowledgement is carried over. One level of
-            // rollback - the restored version has no further pointer.
-            writeRollbackJournal(new RollbackJournal(rollbackRemovedId, pluginId,
-                activePluginTitle, activePluginPrompt, activePluginLineage,
-                rollbackSecurity, rollbackTrusted));
+            // Rollback mount SUCCEEDED. Order (issue #5 review round 7):
+            //   1. journal durably  - a HARD precondition: without it no
+            //      archive mutation happens at all;
+            //   2. ONE atomic, durable archive write (remove the failed entry
+            //      + write the restored version with ITS OWN review state +
+            //      the user's acknowledgement);
+            //   3. the active pointer, durably;
+            //   4. only then the journal is cleared.
+            // Any failure before step 4 keeps the journal, so the next start
+            // replays the commit.
+            String restoredStatus = ownVersionStatus(pluginId);
+            if (!writeRollbackJournal(new RollbackJournal(rollbackRemovedId, pluginId,
+                    activePluginTitle, activePluginPrompt, activePluginLineage,
+                    restoredStatus, rollbackTrusted))) {
+                Log.e(TAG, "Rollback journal not durable - archive left untouched");
+                return;
+            }
             journalOpen = true;
             if (rollbackCommitCrashPoint == CRASH_AFTER_JOURNAL) {
                 Log.w(TAG, "FAULT-INJECTION: exit after the rollback journal");
                 return;
             }
-            archive.remove(rollbackRemovedId);
-            if (rollbackCommitCrashPoint == CRASH_AFTER_REMOVE) {
-                Log.w(TAG, "FAULT-INJECTION: exit after removing " + rollbackRemovedId);
+            if (!archive.commitRollback(rollbackRemovedId, pluginId, activePluginTitle,
+                    activePluginPrompt, System.currentTimeMillis(), activePluginLineage,
+                    restoredStatus, rollbackTrusted)) {
+                Log.e(TAG, "Rollback archive write failed - journal retained for replay");
                 return;
             }
-            archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
-                System.currentTimeMillis(), activePluginLineage, null,
-                rollbackSecurity);
-            if (rollbackCommitCrashPoint == CRASH_AFTER_ADD) {
-                Log.w(TAG, "FAULT-INJECTION: exit after writing " + pluginId
-                    + ", before the active pointer");
+            if (rollbackCommitCrashPoint == CRASH_AFTER_ARCHIVE) {
+                Log.w(TAG, "FAULT-INJECTION: exit after the archive write, "
+                    + "before the active pointer");
                 return;
             }
-            if (rollbackTrusted) {
-                // The human acknowledgement was given for THIS app lineage;
-                // the restored previous version must not silently lose it.
-                archive.setTrusted(pluginId, true);
-            }
-            Log.i(TAG, "Rollback committed: removed " + rollbackRemovedId
+            Log.i(TAG, "Rollback archive committed: removed " + rollbackRemovedId
                 + ", current is now " + pluginId
-                + " trusted=" + rollbackTrusted + " security=" + rollbackSecurity);
+                + " trusted=" + rollbackTrusted + " security=" + restoredStatus);
         } else {
             PluginArchive.Entry existing = archive.find(pluginId);
             String security = existing != null ? existing.securityStatus : null;
@@ -1836,9 +1855,10 @@ public class MetaEngine {
             if (existing == null && replaceInPlace && replacedEntry != null) {
                 // An in-session revision of an IMPORTED app: the new version
                 // keeps the import provenance and the user acknowledgement,
-                // but the approval does NOT transfer - it was bound to the
-                // replaced version sources (issue #1 review round 6).
-                security = inheritedReviewStatus(replacedEntry.securityStatus);
+                // but it has NO approval of its own - merely having been
+                // mounted does not satisfy the mandatory review promise
+                // (issue #1 review rounds 6/7).
+                security = appIsImported(replacedEntry) ? STATUS_PENDING : null;
                 carryTrusted = replacedEntry.trusted;
             }
             archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
@@ -1848,6 +1868,19 @@ public class MetaEngine {
             if (carryTrusted) {
                 archive.setTrusted(pluginId, true);
             }
+            if (replaceInPlace && replacedId != null) {
+                // The replaced build keeps its OWN record and is marked
+                // superseded: its sources were overwritten, so its approval
+                // hash can no longer be re-verified.
+                versionReviews.markSuperseded(replacedId,
+                    replacedEntry != null ? replacedEntry.securityStatus : null);
+            }
+        }
+        // Per-version record of the build that really mounted: it RAN.
+        PluginArchive.Entry mountedEntry = archive.find(pluginId);
+        if (appIsImported(mountedEntry)) {
+            versionReviews.markRan(pluginId,
+                mountedEntry != null ? mountedEntry.securityStatus : null);
         }
         // Same-prompt cache: only brand-new generations are recorded
         // (feedback revisions and archive switches are not new prompts).
@@ -1856,16 +1889,35 @@ public class MetaEngine {
         }
         // A successful attach clears the lineage's self-heal budget.
         resetSelfHealBudget(newLineage);
-        saveActivePluginFull(pluginId, activePluginPrompt, activePluginTitle, activePluginLineage);
+        boolean activeSaved = saveActivePluginFull(pluginId, activePluginPrompt,
+            activePluginTitle, activePluginLineage);
         if (journalOpen) {
-            // The commit is complete: the archive and the active pointer both
-            // name the restored version.
+            if (!activeSaved) {
+                // The archive is committed but the pointer is not: keep the
+                // journal so the next start finishes the commit.
+                Log.e(TAG, "Active pointer write failed - journal retained for replay");
+                return;
+            }
+            // Archive AND active pointer are both durable: the commit is done.
             clearRollbackJournal();
         }
         if (switchLineageChanged) {
             // Mount-succeeded-only clearing (see the lineage comparison above).
             clearFeedbackHistory();
         }
+    }
+
+    /**
+     * The review status of ONE version from its own record; the archive entry
+     * mirror is only consulted for the entry's current version (legacy data).
+     */
+    private String ownVersionStatus(String versionId) {
+        VersionReviews.Record record = versionReviews.get(versionId);
+        if (record != null) {
+            return record.status;
+        }
+        PluginArchive.Entry entry = archive.find(versionId);
+        return entry != null ? entry.securityStatus : null;
     }
 
     /**
@@ -1901,44 +1953,93 @@ public class MetaEngine {
     }
 
     /**
-     * Review state for a version that takes over an entry WITHOUT a verifiable
-     * approval of its own - the rollback target of a previously running
-     * version, or an in-session revision of imported code (issues #1 review
-     * rounds 5/6). An imported app stays recognisably imported but is never
-     * claimed approved for the new code: no hash is inherited and it does not
-     * degrade to a sourceless local entry. Local apps stay local (null).
+     * Whether an app came from a share package - an APP-level property its
+     * versions share. Local apps (no security status anywhere) skip the
+     * per-version approval rule entirely.
      */
-    private static String inheritedReviewStatus(String securityStatus) {
-        return (securityStatus == null || securityStatus.isEmpty()) ? null : STATUS_UNVERIFIED;
+    private boolean appIsImported(PluginArchive.Entry entry) {
+        if (entry == null) {
+            return false;
+        }
+        if (entry.securityStatus != null && !entry.securityStatus.isEmpty()) {
+            return true;
+        }
+        VersionReviews.Record current = versionReviews.get(entry.id);
+        if (current != null && current.status != null && !current.status.isEmpty()) {
+            return true;
+        }
+        VersionReviews.Record previous = entry.prevId != null
+            ? versionReviews.get(entry.prevId) : null;
+        return previous != null && previous.status != null && !previous.status.isEmpty();
     }
 
     /**
-     * The ONE per-version approval rule every load path obeys - archive
-     * switch, cold-start restore and automatic rollback alike (issue #1
-     * review round 6):
-     *   null / ""          local generation            -> may load
-     *   pending            never reviewed              -> MUST be reviewed first
-     *   approved:<sha256>  bound to the sources        -> may load iff the hash still matches
-     *   unverified         ran before, no verifiable approval -> may load (never "approved")
-     *   anything else                                  -> fail closed: review first
+     * The ONE rule every load path obeys, checked on the version that is
+     * ACTUALLY about to be loaded - archive switch, cold-start restore and
+     * automatic rollback alike (issue #1 review rounds 6/7). Authorization is
+     * never derived from another version's record:
+     * <pre>
+     *   local app (no foreign code anywhere)        -> may load
+     *   this version: pending / no record            -> MUST be reviewed first
+     *   this version: approved:&lt;sha256&gt;
+     *       hash matches the current sources         -> may load
+     *       superseded AND it ran before             -> may load under the explicit
+     *                                                  compatibility rule: this exact
+     *                                                  build passed the review and ran;
+     *                                                  its sources were replaced by a
+     *                                                  newer build, so the hash can no
+     *                                                  longer be re-verified. It is
+     *                                                  never treated as approved.
+     *       otherwise (its own sources changed)      -> review first
+     *   legacy derived status ("unverified")         -> review first (fail closed)
+     *   anything else                                -> review first (fail closed)
+     * </pre>
      */
-    private boolean mayLoadWithoutReview(PluginArchive.Entry entry) {
-        if (entry == null) {
+    private boolean mayLoadVersion(String versionId, PluginArchive.Entry entry) {
+        if (!appIsImported(entry)) {
             return true;
         }
-        String status = entry.securityStatus;
+        VersionReviews.Record record = versionReviews.get(versionId);
+        String status;
+        boolean ran;
+        boolean superseded;
+        if (record != null) {
+            status = record.status;
+            ran = record.ran;
+            superseded = record.superseded;
+        } else if (versionId != null && versionId.equals(entry.id)) {
+            // Legacy mirror: the entry describes its current version. A
+            // derived status ("unverified") is NOT an approval of this build.
+            status = entry.securityStatus;
+            ran = false;
+            superseded = false;
+        } else {
+            // A build of an imported app with no record of its own.
+            return false;
+        }
         if (status == null || status.isEmpty()) {
-            return true;
+            // The app is imported but this build carries no foreign-code
+            // status: no verifiable approval for it.
+            return false;
         }
         if (STATUS_PENDING.equals(status)) {
             return false;
         }
-        if (STATUS_UNVERIFIED.equals(status)) {
-            return true;
-        }
         if (status.startsWith("approved:")) {
-            return !requiresReReview(entry);
+            String reviewedHash = status.substring("approved:".length());
+            String currentHash = currentSourceHash(entry);
+            if (currentHash != null && reviewedHash.equals(currentHash)) {
+                return true;
+            }
+            if (superseded && ran) {
+                Log.w(TAG, "Loading superseded version " + versionId
+                    + " under the reviewed-and-ran compatibility rule"
+                    + " (its sources were replaced; not treated as approved)");
+                return true;
+            }
+            return false;
         }
+        // Legacy "unverified" and anything unknown: fail closed.
         return false;
     }
 
@@ -1966,12 +2067,23 @@ public class MetaEngine {
         }
     }
 
-    private void writeRollbackJournal(RollbackJournal journal) {
+    /**
+     * Writes the rollback journal. A durable journal is a HARD PRECONDITION
+     * for any archive mutation (issue #5 review round 7): when this returns
+     * false the caller must leave the archive untouched.
+     */
+    private boolean writeRollbackJournal(RollbackJournal journal) {
+        if (failJournalWriteForTest) {
+            failJournalWriteForTest = false;
+            Log.e(TAG, "FAULT-INJECTION: rollback journal write failed");
+            return false;
+        }
         boolean success = pluginPrefs.edit()
             .putString(KEY_PENDING_ROLLBACK, new Gson().toJson(journal))
             .commit();
         Log.i(TAG, "Rollback journal written removed=" + journal.removedId
             + " restored=" + journal.restoredId + " success=" + success);
+        return success;
     }
 
     private void clearRollbackJournal() {
@@ -1982,10 +2094,11 @@ public class MetaEngine {
     /**
      * Replays an interrupted rollback commit (issue #5). The journal is
      * written durably BEFORE the first archive mutation and cleared only after
-     * the active pointer is committed, so a process exit anywhere in between
-     * leaves a replayable record. This runs BEFORE the orphan sweep: the
-     * restored version must be listed again before anything can mistake its
-     * files for orphans. The replay is idempotent.
+     * BOTH the archive write and the active pointer are durable, so a process
+     * exit or a failed write anywhere in between leaves a replayable record.
+     * This runs BEFORE the orphan sweep: the restored version must be listed
+     * again before anything can mistake its files for orphans. The replay is
+     * idempotent; the journal is kept until every step succeeded.
      */
     private void repairPendingRollback() {
         String json = pluginPrefs.getString(KEY_PENDING_ROLLBACK, null);
@@ -2006,20 +2119,22 @@ public class MetaEngine {
         }
         Log.w(TAG, "Repairing interrupted rollback commit: " + journal.removedId
             + " -> " + journal.restoredId);
-        // Restored entry FIRST: it must never be missing from the archive.
-        archive.addFront(journal.restoredId, journal.title, journal.prompt,
-            System.currentTimeMillis(), journal.lineage, null, journal.security);
-        if (journal.trusted) {
-            archive.setTrusted(journal.restoredId, true);
-        }
-        if (journal.removedId != null && !journal.removedId.isEmpty()
-                && !journal.removedId.equals(journal.restoredId)) {
-            archive.remove(journal.removedId);
+        // One atomic, DURABLE archive write: the restored version listed (with
+        // its own review state and the acknowledgement) and the failed entry
+        // dropped. A failure keeps the journal for the next start.
+        if (!archive.commitRollback(journal.removedId, journal.restoredId, journal.title,
+                journal.prompt, System.currentTimeMillis(), journal.lineage,
+                journal.security, journal.trusted)) {
+            Log.e(TAG, "Rollback repair: archive write failed - journal retained");
+            return;
         }
         // The mount succeeded (the journal only exists after a real mount), so
         // the active pointer must name the restored version.
-        saveActivePluginFull(journal.restoredId, journal.prompt, journal.title,
-            journal.lineage);
+        if (!saveActivePluginFull(journal.restoredId, journal.prompt, journal.title,
+                journal.lineage)) {
+            Log.e(TAG, "Rollback repair: active pointer write failed - journal retained");
+            return;
+        }
         clearRollbackJournal();
         Log.w(TAG, "Rollback commit repaired: active=" + journal.restoredId);
     }
@@ -2152,21 +2267,6 @@ public class MetaEngine {
             return;
         }
 
-        // Cold start obeys the SAME per-version approval rule as the archive
-        // path (issue #1 review round 6): a version that may not be loaded
-        // without a fresh review goes through the mandatory model review
-        // first - the restore never bypasses the gate by loading the dex
-        // directly.
-        PluginArchive.Entry activeEntry = archive.find(pluginId);
-        if (activeEntry != null && !mayLoadWithoutReview(activeEntry)) {
-            synchronized (pluginStateLock) {
-                restoreRollbackTarget = null;
-            }
-            archive.setSecurityStatus(pluginId, STATUS_PENDING);
-            startImportedReview(activeEntry, callback);
-            return;
-        }
-
         // A recorded cold-start rollback loads the PREVIOUS version's dex
         // instead of the broken current one; the persisted pointer still
         // names the current version until the mount succeeds.
@@ -2174,6 +2274,28 @@ public class MetaEngine {
         synchronized (pluginStateLock) {
             loadId = (restoreRollbackTarget != null && !restoreRollbackTarget.isEmpty())
                 ? restoreRollbackTarget : pluginId;
+        }
+
+        // Cold start obeys the per-version rule on the version it will
+        // ACTUALLY load (issue #1 review round 7): a rollback target is
+        // judged by its OWN record, never by the current entry's state.
+        PluginArchive.Entry activeEntry = archive.find(pluginId);
+        if (activeEntry != null && !mayLoadVersion(loadId, activeEntry)) {
+            synchronized (pluginStateLock) {
+                restoreRollbackTarget = null;
+            }
+            if (loadId.equals(pluginId)) {
+                // The current version itself needs a fresh review.
+                archive.setSecurityStatus(pluginId, STATUS_PENDING);
+                startImportedReview(activeEntry, callback);
+            } else {
+                // The rollback version carries no authorization of its own
+                // and its sources are gone, so there is nothing to review.
+                // The persisted state stays untouched.
+                mainHandler.post(() -> callback.onError(context.getString(
+                    R.string.err_restore_failed, "rollback version not authorized")));
+            }
+            return;
         }
 
         File dexFile = getPluginDexFile(loadId);
@@ -2231,7 +2353,7 @@ public class MetaEngine {
                 && !entry.prevId.isEmpty() && !entry.prevId.equals(originalId)
                 && !entry.prevId.equals(loadId)
                 && getPluginDexFile(entry.prevId).exists()) ? entry.prevId : null;
-            if (rollbackId != null) {
+            if (rollbackId != null && mayLoadVersion(rollbackId, entry)) {
                 PluginLoader.LoadResult fallback =
                     loader.loadPlugin(rollbackId, getPluginDexFile(rollbackId));
                 if (fallback.success) {
@@ -2240,11 +2362,10 @@ public class MetaEngine {
                     synchronized (pluginStateLock) {
                         // Deferred commit: applied by markPluginActive after
                         // the mount; nothing is persisted here. The restored
-                        // version's own approval cannot be verified -> kept
-                        // under review (issue #1 review round 5).
+                        // version keeps its OWN review record - no status is
+                        // derived from the failed version (issue #1 round 7).
                         pendingSwitchUndo.put(rollbackId, new PendingUndo("", "", "", "",
-                            originalId, inheritedReviewStatus(entry.securityStatus),
-                            entry.trusted));
+                            originalId, entry.trusted));
                         activePluginId = rollbackId;
                         activePluginTitle = entry.title;
                         activePluginPrompt = entry.prompt;
@@ -2281,17 +2402,13 @@ public class MetaEngine {
             // The recorded rollback target loaded: the restored previous
             // version takes over in memory; the archive rewrite and the
             // active pointer are committed by markPluginActive after the
-            // mount (issues #1/#2 review round 5). The security state and
-            // the user's trust acknowledgement come from the FAILED entry;
-            // the previous version's own approval cannot be verified, so the
-            // caller decides the status (see the switch path: it carries the
-            // entry's status; hasRestorablePlugin records no status change).
+            // mount (issues #1/#2 review round 5). The restored version keeps
+            // its OWN review record and the user's acknowledgement comes from
+            // the entry (issue #1 review round 7).
             PluginArchive.Entry entry = archive.find(originalId);
             synchronized (pluginStateLock) {
                 pendingSwitchUndo.put(loadId, new PendingUndo("", "", "", "",
-                    originalId,
-                    inheritedReviewStatus(entry != null ? entry.securityStatus : null),
-                    entry != null && entry.trusted));
+                    originalId, entry != null && entry.trusted));
                 activePluginId = loadId;
                 activePluginTitle = entry != null ? entry.title : "";
                 activePluginPrompt = entry != null ? entry.prompt : "";
@@ -2676,8 +2793,13 @@ public class MetaEngine {
     }
 
     /** Writes the full active info (id / prompt / title / lineage) directly. */
-    private void saveActivePluginFull(String pluginId, String userIntent, String title,
-                                      String lineage) {
+    private boolean saveActivePluginFull(String pluginId, String userIntent, String title,
+                                         String lineage) {
+        if (failActiveWriteForTest) {
+            failActiveWriteForTest = false;
+            Log.e(TAG, "FAULT-INJECTION: active pointer write failed");
+            return false;
+        }
         boolean success = pluginPrefs.edit()
             .putString(KEY_ACTIVE_PLUGIN_ID, pluginId)
             .putString(KEY_ACTIVE_PLUGIN_PROMPT, userIntent == null ? "" : userIntent)
@@ -2685,6 +2807,7 @@ public class MetaEngine {
             .putString(KEY_ACTIVE_PLUGIN_LINEAGE, lineage == null ? "" : lineage)
             .commit();
         Log.i(TAG, "Persist active plugin full id=" + pluginId + " success=" + success);
+        return success;
     }
 
     private void clearSavedActivePluginId() {
@@ -2860,15 +2983,16 @@ public class MetaEngine {
             return;
         }
 
-        // Security gate for externally shared apps: the SAME per-version rule
-        // the cold-start restore applies (mayLoadWithoutReview). A pending
-        // entry has never passed the mandatory model review and must not run;
-        // an approved:<hash> entry re-verifies the hash against the current
-        // sources, so a revision that changed the code is reviewed again.
-        // There is no bypass and no default-allow on failure.
+        // Security gate for externally shared apps: the per-version rule,
+        // checked on the version about to be loaded (mayLoadVersion). A
+        // pending version has never passed the mandatory model review and
+        // must not run; an approved:<hash> version re-verifies the hash
+        // against the current sources. There is no bypass and no
+        // default-allow on failure.
         PluginArchive.Entry entry = archive.find(pluginId);
-        if (entry != null && !mayLoadWithoutReview(entry)) {
+        if (entry != null && !mayLoadVersion(pluginId, entry)) {
             archive.setSecurityStatus(pluginId, STATUS_PENDING);
+            versionReviews.put(pluginId, STATUS_PENDING, false, false);
             startImportedReview(entry, callback);
             return;
         }
@@ -2890,11 +3014,14 @@ public class MetaEngine {
                 // Automatic fallback: the current version failed to load
                 // (missing dex, corrupt build). When the entry carries a
                 // hidden previous version, roll back to it instead of
-                // failing - the user keeps a working app.
+                // failing - the user keeps a working app. The rollback
+                // version is judged by its OWN record before it is loaded
+                // (issue #1 review round 7).
                 PluginArchive.Entry failedEntry = archive.find(pluginId);
                 String rollbackId = failedEntry != null ? failedEntry.prevId : null;
                 PluginLoader.LoadResult fallback = null;
-                if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
+                if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)
+                        && mayLoadVersion(rollbackId, failedEntry)) {
                     File rollbackDex = getPluginDexFile(rollbackId);
                     if (rollbackDex.exists()) {
                         fallback = loader.loadPlugin(rollbackId, rollbackDex);
@@ -3045,6 +3172,8 @@ public class MetaEngine {
         // Reviewed + compiled from reviewed sources: the approval binds to
         // the source hash, so any later change forces a fresh review.
         archive.setSecurityStatus(pluginId, "approved:" + reviewedHash);
+        // The approval belongs to THIS build (issue #1 review round 7).
+        versionReviews.put(pluginId, "approved:" + reviewedHash, false, false);
         mainHandler.post(() -> switchToArchivedPlugin(pluginId, callback));
     }
 
@@ -3090,15 +3219,12 @@ public class MetaEngine {
             // markPluginActive AFTER the host mounted the candidate, so the
             // prefs still hold the old app on failure - issue #2). The
             // rollback fields carry the DEFERRED rollback commit: which entry
-            // to drop, and the restored version's review state. The previous
-            // version's OWN approval cannot be verified (its source workspace
-            // was overwritten by the revision), so it is kept UNDER REVIEW
-            // ("pending") - never inheriting the current version's hash, never
-            // degrading to a sourceless local entry (issue #1 review round 5).
+            // to drop and the user's acknowledgement. The restored version
+            // keeps its OWN review record - no status is derived from the
+            // failed version (issue #1 review round 7).
             pendingSwitchUndo.put(loadedId,
                 new PendingUndo(curId, curTitle, curPrompt, curLineage,
                     rollbackId != null ? entryId : null,
-                    rollbackId != null ? inheritedReviewStatus(entry.securityStatus) : null,
                     rollbackId != null && entry.trusted));
             // The switch target takes over the foreground with its own title, prompt and lineage
             activePluginId = loadedId;
@@ -3201,6 +3327,12 @@ public class MetaEngine {
         if (wasActive) {
             clearSavedActivePluginId();
             clearFeedbackHistory();
+        }
+        // The deleted build's own review record goes with it (and so does the
+        // hidden rollback version's).
+        versionReviews.remove(pluginId);
+        if (rollbackId != null && !rollbackId.isEmpty()) {
+            versionReviews.remove(rollbackId);
         }
         Log.i(TAG, "Deleted plugin: " + pluginId + " wasActive=" + wasActive);
     }
