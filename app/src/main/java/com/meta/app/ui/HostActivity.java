@@ -1585,8 +1585,13 @@ public class HostActivity extends AppCompatActivity
      */
     private void showTrustDialog(PluginArchive.Entry entry, Runnable onAcknowledged) {
         if (isFinishing() || isDestroyed()) {
-            markEntryTrusted(entry.id);
-            onAcknowledged.run();
+            // NO dialog can be shown - and none was. The entry must stay
+            // UN-acknowledged: writing trusted=true here would be a
+            // confirmation the user never gave (issue #4 review round 5).
+            // The next surviving host shows the notice before any runnable
+            // path; the callback (e.g. opening the archive) is dropped too.
+            Log.w(TAG, "Trust notice skipped (host finishing/destroyed); entry "
+                + entry.id + " stays un-acknowledged");
             return;
         }
         new android.app.AlertDialog.Builder(HostActivity.this)

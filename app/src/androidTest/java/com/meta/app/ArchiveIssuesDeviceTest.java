@@ -506,8 +506,12 @@ public class ArchiveIssuesDeviceTest {
             assertNotNull(prevEntry);
             org.junit.Assert.assertNull("Restored version carries no further pointer",
                 prevEntry.prevId);
-            assertEquals("Security state must survive the rollback",
-                "approved:" + hash, prevEntry.securityStatus);
+            // The previous version's own approval cannot be verified: it must
+            // stay UNDER REVIEW, never inheriting the current version's hash
+            // (issue #1 review round 5).
+            assertEquals("Restored imported version stays under review",
+                "pending", prevEntry.securityStatus);
+            assertTrue("User trust acknowledgement must carry over", prevEntry.trusted);
             assertEquals("Active pointer must be the restored version",
                 prevId, activePrefs(context).getString("active_plugin_id", ""));
         } finally {
@@ -669,13 +673,15 @@ public class ArchiveIssuesDeviceTest {
     public void issue3_parallelImportsBothSurvive() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         PluginArchive archive = new PluginArchive(context);
-        // Idempotency: drop import/host-marker residue from previous runs
-        // (the external harness deletes them after read-back).
+        String suffix = runSuffix();
+        // Idempotency: drop residue from previous runs by THIS fixture's
+        // unique naming only (never generic titles that could hit the user's
+        // own archives - review round 5). The external harness deletes this
+        // run's entries after read-back.
         MetaEngine cleaner = new MetaEngine(context);
         for (PluginArchive.Entry stale : archive.list()) {
-            if (stale.title != null && (stale.title.equals("ImpA")
-                    || stale.title.equals("ImpB")
-                    || stale.title.equals("HostWriteMarker"))) {
+            if (stale.id != null && (stale.id.startsWith("plugin_i3hostmark_")
+                    || (stale.title != null && stale.title.startsWith("MetaApkTestImp")))) {
                 cleaner.deleteArchivedPlugin(stale.id);
             }
         }
@@ -696,8 +702,8 @@ public class ArchiveIssuesDeviceTest {
                 String threadTag = Thread.currentThread().getName();
                 try (ZipOutputStream zip = new ZipOutputStream(bos)) {
                     zip.putNextEntry(new ZipEntry("meta.json"));
-                    zip.write(("{\"version\":2,\"title\":\"Imp" + threadTag
-                        + "\",\"prompt\":\"\"}").getBytes("UTF-8"));
+                    zip.write(("{\"version\":2,\"title\":\"MetaApkTestImp" + threadTag
+                        + "_" + suffix + "\",\"prompt\":\"\"}").getBytes("UTF-8"));
                     zip.closeEntry();
                     zip.putNextEntry(new ZipEntry("workspace/src/DynamicPlugin.java"));
                     zip.write("class DynamicPlugin {}".getBytes("UTF-8"));
@@ -748,10 +754,55 @@ public class ArchiveIssuesDeviceTest {
                 writerDone.countDown();
             }
         }, "host-writer");
-        t1.start();
-        t2.start();
-        writer.start();
-        gate.countDown();
+        // Deterministic contention AT THE WRITE BOUNDARY (review round 5):
+        // the probe runs INSIDE the archive lock right before the real
+        // write. The first committer signals and briefly holds the lock, so
+        // the test can assert another writer is BLOCKED on the same boundary
+        // while the first one is committing - no thread-scheduling luck.
+        final CountDownLatch firstCommit = new CountDownLatch(1);
+        PluginArchive.lockProbe = () -> {
+            if (firstCommit.getCount() > 0) {
+                firstCommit.countDown();
+                try {
+                    Thread.sleep(800);
+                } catch (InterruptedException ignored) {
+                    // fall through; the hold just ends earlier
+                }
+            }
+        };
+        try {
+            t1.start();
+            t2.start();
+            writer.start();
+            gate.countDown();
+            assertTrue("No writer reached the archive write boundary",
+                firstCommit.await(30, TimeUnit.SECONDS));
+            Thread.sleep(400);  // inside the first committer's hold
+            // The import threads handed their work to SharePackage's internal
+            // writer threads, so sample EVERY thread: while the first
+            // committer holds the archive lock, at least one other thread
+            // must be BLOCKED on the PluginArchive monitor (same boundary).
+            boolean blockedOnArchive = false;
+            for (java.util.Map.Entry<Thread, StackTraceElement[]> e
+                    : Thread.getAllStackTraces().entrySet()) {
+                if (e.getKey().getState() != Thread.State.BLOCKED) {
+                    continue;
+                }
+                for (StackTraceElement el : e.getValue()) {
+                    if (el.getClassName().contains("PluginArchive")) {
+                        blockedOnArchive = true;
+                        break;
+                    }
+                }
+                if (blockedOnArchive) {
+                    break;
+                }
+            }
+            assertTrue("Another writer must be BLOCKED on the PluginArchive "
+                + "monitor while the first committer holds it", blockedOnArchive);
+        } finally {
+            PluginArchive.lockProbe = null;
+        }
         assertTrue("Imports did not finish", done.await(90, TimeUnit.SECONDS));
         assertTrue("Host writer did not finish", writerDone.await(90, TimeUnit.SECONDS));
         assertEquals("Both imports must succeed", 0, failures.get());
@@ -832,5 +883,53 @@ public class ArchiveIssuesDeviceTest {
         assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
         assertTrue("tgt dex deletion failed", tgtDex.delete());
         // State left in place for the external harness; no cleanup here.
+    }
+
+    // ---------- external-harness seed: the ORIGINAL #2 chain under a PID change ----------
+
+    /**
+     * Seeds the ORIGINAL issue #2 chain for the external harness: switching to
+     * a candidate that fails in onCreate rolls the previous foreground app
+     * back (counters prove both); the persisted active stays the previous
+     * app. The harness then force-stops/restarts (PID change) and must see
+     * the PREVIOUS app restore. No cleanup here.
+     */
+    @Test
+    public void issue12b_seedForegroundRollbackForHarness() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i12b")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i12bcur_" + suffix;
+        String candId = "plugin_i12bcand_" + suffix;
+        String curLineage = "lineage_i12bcur_" + suffix;
+        String candLineage = "lineage_i12bcand_" + suffix;
+        String curMarker = "I12BCUR" + suffix;
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i12b_cur_counter"));
+        buildDex(context, candId, candLineage,
+            boomSrc("I12BCAND" + suffix, "i12b_cand_counter"));
+        archive.addFront(candId, "I12BCand", "p", System.currentTimeMillis(), candLineage);
+        archive.addFront(curId, "I12BCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I12BCur", "p", curLineage);
+        PluginArchive.Entry candEntry = archive.find(candId);
+        assertNotNull(candEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+        final HostActivity switchHost = host;
+        onMain(() -> switchHost.switchToArchived(candEntry));
+        // Candidate fails in onCreate; the previous foreground is re-mounted.
+        waitFor(() -> counterValue(context, candLineage, "i12b_cand_counter") == 1
+                && counterValue(context, curLineage, "i12b_cur_counter") == 2,
+            30_000, "candidate failed and previous foreground re-mounted");
+        waitForMarker(host, curMarker, 60_000);
+        // State left in place: persisted active = cur; the harness verifies a
+        // PID change still restores cur. No cleanup here.
     }
 }

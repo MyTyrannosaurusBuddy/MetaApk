@@ -267,12 +267,25 @@ public class PluginArchive {
         }
     }
 
+    /**
+     * Test-only probe for deterministic concurrency coverage: when set, it
+     * runs INSIDE the archive lock right before the actual write, so device
+     * tests can hold the lock and prove other writers are blocked at the
+     * same write boundary (issue #3 review round 5). Always null in
+     * production - no effect.
+     */
+    public static volatile Runnable lockProbe;
+
     private void save(List<Entry> entries) {
         // apply(), not commit(): the archive list is the only data structure
         // that grows without bound and gets serialized on the main thread
         // (switch/generate/delete). The active-plugin and pending-task prefs
         // keep commit() because crash consistency matters there; an archive
         // entry at most becomes an orphaned dir that the next launch sweeps.
+        Runnable probe = lockProbe;
+        if (probe != null) {
+            probe.run();
+        }
         prefs.edit()
             .putString(KEY_ENTRIES, serializeEntries(entries))
             .apply();
