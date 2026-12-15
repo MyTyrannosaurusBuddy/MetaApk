@@ -43,25 +43,36 @@ public class VersionReviews {
         /**
          * null/"" = no foreign code in this build (local generation);
          * "pending" = foreign code that has NOT passed the model review;
-         * "approved:<sha256>" = passed AND re-verified against the current
-         * sources; "approved-historical" = it was approved in the past for
-         * its own sources, which are no longer available, so the approval
-         * could NOT be re-verified this time. Legacy derived statuses (e.g.
-         * "unverified") are never written any more and are treated as "no
-         * verifiable approval" by the gate.
+         * "approved:<sha256>" = passed, bound to the reviewed sources;
+         * "approved-historical" = approved in the past for its own sources,
+         * which a newer build replaced, so it can no longer be re-verified.
+         * Legacy derived statuses (e.g. "unverified") are never written any
+         * more and are treated as "no verifiable approval" by the gate.
          */
         public String status;
         /** This exact build was really mounted at least once. */
         public boolean ran;
         /** A newer build of the same app replaced this one (its sources are gone). */
         public boolean superseded;
+        /**
+         * The status was written for THIS build id (a real per-build
+         * approval). False for records derived from the archive entry mirror
+         * (legacy migration): those keep the original acceptance boundary -
+         * see mayLoadVersion.
+         */
+        public boolean evidenced;
 
         public Record() {}
 
         public Record(String status, boolean ran, boolean superseded) {
+            this(status, ran, superseded, false);
+        }
+
+        public Record(String status, boolean ran, boolean superseded, boolean evidenced) {
             this.status = status;
             this.ran = ran;
             this.superseded = superseded;
+            this.evidenced = evidenced;
         }
     }
 
@@ -110,14 +121,18 @@ public class VersionReviews {
         }
     }
 
-    /** Writes one version's full record (replacing any previous one). */
+    /**
+     * Writes one version's full record (replacing any previous one). An
+     * explicit per-build write: the status belongs to THIS build id
+     * ({@code evidenced = true}).
+     */
     public void put(String versionId, String status, boolean ran, boolean superseded) {
         if (versionId == null || versionId.isEmpty()) {
             return;
         }
         synchronized (LOCK) {
             Map<String, Record> map = read();
-            map.put(versionId, new Record(status, ran, superseded));
+            map.put(versionId, new Record(status, ran, superseded, true));
             write(map);
         }
     }

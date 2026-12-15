@@ -1939,4 +1939,172 @@ public class ArchiveIssuesDeviceTest {
             // Nothing to clean here: the harness verifies the rollback first.
         }
     }
+
+    // ---------- issue #1i: a candidate that fails to MOUNT restores the persisted version ----------
+
+    /**
+     * A reviewed candidate that compiles and instantiates but throws in
+     * onCreate must return the host to the approved persisted version A -
+     * directly, without starting the same review again (issue #1 review round
+     * 11). Entered from a DIFFERENT foreground, and proven by A's mount
+     * counter: it must have been mounted a second time.
+     */
+    @Test
+    public void issue1i_failedCandidateMountRestoresPersistedVersion() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        com.meta.app.core.VersionReviews reviews = new com.meta.app.core.VersionReviews(context);
+        String suffix = runSuffix();
+        String aId = "plugin_i1ia_" + suffix;
+        String goodId = "plugin_i1igood_" + suffix;
+        String lineage = "lineage_i1i_" + suffix;
+        String goodLineage = "lineage_i1igood_" + suffix;
+        String aMarker = "I1IA" + suffix;
+        String bMarker = "I1IB" + suffix;
+        String goodMarker = "I1IGOOD" + suffix;
+        String aCounter = "i1i_a_counter";
+        String bCounter = "i1i_b_counter";
+        File aDex = new File(context.getFilesDir(), "plugins/" + aId + "/dex/classes.dex");
+        try {
+            buildDex(context, aId, lineage, okSrc(aMarker, aCounter));
+            buildDex(context, goodId, goodLineage, okSrc(goodMarker, "i1i_good_counter"));
+            String hashA = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage)).sha256;
+            archive.addFront(goodId, "I1IGood", "p", System.currentTimeMillis(), goodLineage);
+            archive.addFront(aId, "I1IA", "p", System.currentTimeMillis(), lineage,
+                null, "approved:" + hashA);
+            archive.setTrusted(aId, true);
+            reviews.put(aId, "approved:" + hashA, true, false);
+            setActive(context, aId, "I1IA", "p", lineage);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, aMarker, 60_000);
+            waitFor(() -> counterValue(context, lineage, aCounter) == 1,
+                15_000, "A mounted once at the start");
+
+            // A different foreground: switching away first proves the
+            // candidate failure does not rely on A already being mounted.
+            PluginArchive.Entry goodEntry = archive.find(goodId);
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(goodEntry));
+            waitForMarker(host, goodMarker, 60_000);
+
+            // The pending revision compiles and instantiates but throws in
+            // onCreate.
+            writeWorkspaceSource(context, lineage, boomSrc(bMarker, bCounter));
+            SecurityReview.autoApproveForTest = true;
+            try {
+                PluginArchive.Entry entryA = archive.find(aId);
+                final HostActivity openHost = host;
+                onMain(() -> openHost.switchToArchived(entryA));
+                // The candidate really ran and failed; the host then re-mounts
+                // the approved A directly.
+                waitFor(() -> counterValue(context, lineage, bCounter) == 1,
+                    30_000, "candidate mounted once and failed");
+                waitForMarker(host, aMarker, 60_000);
+                waitFor(() -> counterValue(context, lineage, aCounter) == 2,
+                    30_000, "A was really re-mounted after the failed candidate");
+            } finally {
+                SecurityReview.autoApproveForTest = false;
+            }
+            // No review loop: the candidate must not be mounted again.
+            Thread.sleep(3000);
+            assertEquals("The candidate must not be retried in a loop",
+                1, counterValue(context, lineage, bCounter));
+            assertTrue("A's DEX must be intact", aDex.isFile());
+            com.meta.app.core.VersionReviews.Record recordA = reviews.get(aId);
+            assertNotNull(recordA);
+            assertEquals("A's approval must not be rewritten",
+                "approved:" + hashA, recordA.status);
+            assertEquals("The active pointer must be A again",
+                aId, activePrefs(context).getString("active_plugin_id", ""));
+        } finally {
+            SecurityReview.autoApproveForTest = false;
+            cleanup(context, aId, goodId);
+            reviews.remove(aId);
+            deleteCounter(context, lineage, aCounter);
+            deleteCounter(context, lineage, bCounter);
+            deleteCounter(context, goodLineage, "i1i_good_counter");
+        }
+    }
+
+    // ---------- issue #5k: deleting an entry that SHARES the rollback build keeps the journal ----------
+
+    /**
+     * A and C both reference B; A already mounted the rollback to B and the
+     * archive is committed, but the ACTIVE write failed - the journal still
+     * needs its active repair. Deleting the non-foreground C (whose prevId is
+     * the SAME build B) must NOT drop that journal (issue #5 review round 11).
+     */
+    @Test
+    public void issue5k_seedDeleteSharedRollbackKeepsJournal() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        // Created BEFORE the journal exists, so its constructor cannot replay it.
+        MetaEngine deleter = new MetaEngine(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i5")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i5kcur_" + suffix;
+        String aId = "plugin_i5ka_" + suffix;
+        String bId = "plugin_i5kb_" + suffix;
+        String cId = "plugin_i5kc_" + suffix;
+        String curLineage = "lineage_i5kcur_" + suffix;
+        String aLineage = "lineage_i5ka_" + suffix;
+        String bLineage = "lineage_i5kb_" + suffix;
+        String cLineage = "lineage_i5kc_" + suffix;
+        String curMarker = "I5KCUR" + suffix;
+        String bMarker = "I5KB" + suffix;
+        String bCounter = "i5k_b_counter";
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i5k_cur_counter"));
+        buildDex(context, bId, bLineage, okSrc(bMarker, bCounter));
+        // A and C both point at B as their hidden rollback; A has no dex.
+        archive.addFront(bId, "I5KB", "p", System.currentTimeMillis(), bLineage);
+        archive.addFront(aId, "I5KA", "p", System.currentTimeMillis(), aLineage, bId);
+        archive.addFront(cId, "I5KC", "p", System.currentTimeMillis(), cLineage, bId);
+        archive.addFront(curId, "I5KCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I5KCur", "p", curLineage);
+        PluginArchive.Entry aEntry = archive.find(aId);
+        PluginArchive.Entry cEntry = archive.find(cId);
+        assertNotNull(aEntry);
+        assertNotNull(cEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+
+        // 1. A's rollback mounts (archive committed) but the ACTIVE write
+        //    fails -> the journal still needs its active repair.
+        MetaEngine.failActiveWriteForTest = true;
+        try {
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(aEntry));
+            waitForMarker(host, bMarker, 60_000);
+            waitFor(() -> counterValue(context, aLineage, bCounter) >= 1,
+                15_000, "rollback build really mounted");
+        } finally {
+            MetaEngine.failActiveWriteForTest = false;
+        }
+        assertNotNull("The journal must be on disk",
+            activePrefs(context).getString("pending_rollback_commit", null));
+
+        // 2. Delete the non-foreground C, which SHARES the rollback build B.
+        deleter.deleteArchivedPlugin(cId);
+        assertNotNull("The journal must survive a delete that only shares prevId",
+            activePrefs(context).getString("pending_rollback_commit", null));
+        org.junit.Assert.assertNull("C is gone", archive.find(cId));
+        assertTrue("B's files must survive (still referenced)",
+            new File(context.getFilesDir(),
+                "plugins/" + bId + "/dex/classes.dex").isFile());
+        deleter.destroy();
+        // The archive write goes through apply(): let it reach disk before the
+        // harness reads the on-disk state.
+        Thread.sleep(2500);
+        // State left for the external harness: after a PID change the active
+        // repair must still complete to B.
+    }
 }

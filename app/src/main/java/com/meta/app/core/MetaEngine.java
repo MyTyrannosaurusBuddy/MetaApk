@@ -2122,27 +2122,23 @@ public class MetaEngine {
     }
 
     /**
-     * Whether the version ACTUALLY about to be loaded carries an approval of
-     * its own - archive switch, cold-start restore and automatic rollback
-     * alike (issue #1 review rounds 6/7/10). Authorization is never derived
-     * from another version's record:
+     * Whether the version ACTUALLY about to be loaded may run - archive
+     * switch, cold-start restore and automatic rollback alike (issue #1
+     * review rounds 6/7/10/11). Authorization is never derived from another
+     * version's record:
      * <pre>
-     *   local app (no foreign code anywhere)   -> may load
-     *   this version: approved:&lt;sha256&gt;       -> may load. The approval is bound
-     *                                             to the sources THIS build was
-     *                                             compiled from; whether it can be
-     *                                             re-verified against the current
-     *                                             workspace is decided separately
-     *                                             (approvalReverified) and a load
-     *                                             that cannot be re-verified is
-     *                                             recorded as HISTORICAL, never as
-     *                                             a current approval.
-     *   this version: approved-historical       -> may load (same recording)
-     *   this version: pending / no record       -> MUST be reviewed first
-     *   legacy derived status / anything else   -> review first (fail closed)
+     *   local app (no foreign code anywhere)      -> may load
+     *   EVIDENCED record (the status was written for THIS build id):
+     *       approved:&lt;sha256&gt; / approved-historical -> may load; whether the hash
+     *           can be re-verified against the current workspace is decided
+     *           separately (approvalReverified) and a non-re-verifiable load
+     *           is never presented as a current approval.
+     *   LEGACY record (derived from the entry mirror - no per-build evidence):
+     *       the ORIGINAL acceptance boundary applies: the hash must match the
+     *       current sources, or the version must be superseded AND have run.
+     *       A new candidate id proves nothing about a legacy artifact.
+     *   pending / no record / anything else       -> review first (fail closed)
      * </pre>
-     * The per-version record is the evidence; {@code ran} stays an honest audit
-     * field (never defaulted to true for a build we never saw mount).
      */
     private boolean mayLoadVersion(String versionId, PluginArchive.Entry entry) {
         if (!appIsImported(entry)) {
@@ -2150,12 +2146,21 @@ public class MetaEngine {
         }
         VersionReviews.Record record = versionReviews.get(versionId);
         String status;
+        boolean evidenced;
+        boolean ran;
+        boolean superseded;
         if (record != null) {
             status = record.status;
+            evidenced = record.evidenced;
+            ran = record.ran;
+            superseded = record.superseded;
         } else if (versionId != null && versionId.equals(entry.id)) {
             // Legacy mirror: the entry describes its current version. A
             // derived status ("unverified") is NOT an approval of this build.
             status = entry.securityStatus;
+            evidenced = false;
+            ran = false;
+            superseded = false;
         } else {
             // A build of an imported app with no record of its own.
             return false;
@@ -2168,10 +2173,27 @@ public class MetaEngine {
         if (STATUS_PENDING.equals(status)) {
             return false;
         }
-        if (STATUS_HISTORICAL.equals(status) || status.startsWith("approved:")) {
+        if (!STATUS_HISTORICAL.equals(status) && !status.startsWith("approved:")) {
+            // Legacy "unverified" and anything unknown: fail closed.
+            return false;
+        }
+        if (evidenced) {
             return true;
         }
-        // Legacy "unverified" and anything unknown: fail closed.
+        // Legacy record: keep the original boundary.
+        if (STATUS_HISTORICAL.equals(status)) {
+            return superseded && ran;
+        }
+        String reviewedHash = status.substring("approved:".length());
+        String currentHash = currentSourceHash(entry);
+        if (currentHash != null && reviewedHash.equals(currentHash)) {
+            return true;
+        }
+        if (superseded && ran) {
+            Log.w(TAG, "Loading legacy superseded version " + versionId
+                + " under the reviewed-and-ran compatibility rule");
+            return true;
+        }
         return false;
     }
 
@@ -3426,9 +3448,13 @@ public class MetaEngine {
             return;
         }
         // Delivered as an IN-PLACE REVISION of the reviewed entry: the archive
-        // and the active pointer change only when it really mounts.
+        // and the active pointer change only when it really mounts. The undo
+        // snapshot names the persisted version, so a FAILED mount restores the
+        // in-memory foreground to it (issue #1 review round 11).
         registerPendingPlugin(loadResult.plugin, candidateId, entry.lineage);
         pendingRevisionOf.put(loadResult.plugin, entry.id);
+        pendingSwitchUndo.put(candidateId, new PendingUndo(entry.id, entry.title,
+            entry.prompt, entry.lineage, null, false));
         mainHandler.post(() -> {
             if (destroyed.get()) {
                 discardPlugin(loadResult.plugin);
@@ -3436,6 +3462,25 @@ public class MetaEngine {
             }
             callback.onPlugin(loadResult.plugin);
         });
+    }
+
+    /**
+     * The entry id this pending plugin would replace in place, or null when it
+     * is not a reviewed candidate (issue #1 review round 11).
+     */
+    public String pendingRevisionTarget(PluginContract plugin) {
+        synchronized (pluginStateLock) {
+            return pendingRevisionOf.get(plugin);
+        }
+    }
+
+    /**
+     * Re-mounts the persisted version DIRECTLY after a failed candidate: no
+     * new review of the same sources, the version carries its own approval
+     * (issue #1 review round 11).
+     */
+    public void remountPersistedVersion(String pluginId, RestoreCallback callback) {
+        loadPersistedVersion(pluginId, callback);
     }
 
     /**
@@ -3573,9 +3618,6 @@ public class MetaEngine {
             }
         }
         archive.delete(pluginId);
-        // A pending rollback journal that references this build is obsolete:
-        // its target is gone, so nothing may be replayed (issue #5 round 9).
-        dropJournalReferencing(pluginId, rollbackId);
         // The DELETED build itself may still be referenced by another entry's
         // prevId (a double reference left by an unfinished rollback): its
         // files and review record must survive, or that entry's rollback
@@ -3588,10 +3630,12 @@ public class MetaEngine {
             loader.unloadPlugin(pluginId);
             compiler.cleanPlugin(pluginId);
         }
+        boolean rollbackKept = rollbackId != null && !rollbackId.isEmpty()
+            && !rollbackId.equals(pluginId) && buildStillReferenced(rollbackId);
         if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
             // The hidden previous version belongs to this entry alone - UNLESS
             // another entry still references that build.
-            if (buildStillReferenced(rollbackId)) {
+            if (rollbackKept) {
                 Log.w(TAG, "Kept rollback build " + rollbackId
                     + ": another entry still references it");
             } else {
@@ -3599,6 +3643,17 @@ public class MetaEngine {
                 compiler.cleanPlugin(rollbackId);
                 Log.i(TAG, "Deleted hidden rollback: " + rollbackId);
             }
+        }
+        // A pending rollback journal is obsolete ONLY when the deletion really
+        // removes one of its targets. A shared prevId (another entry pointing
+        // at the same rollback build) does not cancel the transaction: the
+        // build stays and its active repair must still be replayed (issue #5
+        // review round 11).
+        if (!selfStillReferenced) {
+            dropJournalReferencing(pluginId);
+        }
+        if (rollbackId != null && !rollbackId.isEmpty() && !rollbackKept) {
+            dropJournalReferencing(rollbackId);
         }
         if (lineage != null && !lineage.isEmpty() && !lineageStillReferenced(lineage)) {
             // Stored tokens are never trusted as deletion targets: every
@@ -3658,7 +3713,12 @@ public class MetaEngine {
         return false;
     }
 
-    /** Drops a pending rollback journal that references one of the given builds. */
+    /**
+     * Drops a pending rollback journal whose target is one of the given
+     * builds. Callers pass ONLY builds that are really removed - a shared
+     * prevId (another entry pointing at the same rollback build) does not
+     * cancel the transaction (issue #5 review round 11).
+     */
     private void dropJournalReferencing(String... ids) {
         String json = pluginPrefs.getString(KEY_PENDING_ROLLBACK, null);
         if (json == null || json.isEmpty()) {

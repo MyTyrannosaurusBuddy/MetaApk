@@ -1739,7 +1739,42 @@ public class HostActivity extends AppCompatActivity
                     // the PREVIOUS foreground app when one exists, so the user
                     // never sits on a blank screen after a failed switch
                     // (issue #2).
+                    String candidateOf = metaEngine.pendingRevisionTarget(plugin);
                     metaEngine.abortPendingPlugin(plugin);
+                    if (candidateOf != null && !candidateOf.isEmpty()) {
+                        // A REVIEWED CANDIDATE failed to mount: go back to the
+                        // approved persisted version DIRECTLY. Re-opening it
+                        // would start the same review of the same sources
+                        // again (issue #1 review round 11).
+                        String errorSummary = PluginRuntimeGuard.summarize(t);
+                        setStatusText(getString(R.string.status_switch_failed,
+                            errorSummary), R.color.error);
+                        metaEngine.remountPersistedVersion(candidateOf,
+                            new MetaEngine.RestoreCallback() {
+                                @Override
+                                public void onStatusUpdate(String status) {
+                                    setStatusText(status, R.color.accent);
+                                }
+
+                                @Override
+                                public void onPlugin(PluginContract restored) {
+                                    attachPlugin(restored, null, true);
+                                }
+
+                                @Override
+                                public void onError(String message) {
+                                    state = HostState.IDLE;
+                                    progressBar.setVisibility(View.GONE);
+                                    pluginContainer.setVisibility(View.GONE);
+                                    logScroll.setVisibility(View.VISIBLE);
+                                    logText.setText(message);
+                                    setStatusText(getString(
+                                        R.string.status_plugin_runtime_error),
+                                        R.color.error);
+                                }
+                            });
+                        return;
+                    }
                     String previousId = metaEngine.getActivePluginId();
                     PluginArchive.Entry previousEntry = previousId != null
                         && !previousId.isEmpty()
