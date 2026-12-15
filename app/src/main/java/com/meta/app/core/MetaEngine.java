@@ -54,6 +54,12 @@ public class MetaEngine {
     private static final String KEY_PENDING_TASK = "task";
     /** Imported code that has NEVER passed the model review: no load path may run it. */
     private static final String STATUS_PENDING = "pending";
+    /**
+     * Approved in the past for its OWN sources, which are no longer
+     * available - so the approval could NOT be re-verified this time. Never
+     * equivalent to a current "approved:<sha256>" (issue #1 review round 9).
+     */
+    private static final String STATUS_HISTORICAL = "approved-historical";
 
     /**
      * Test-only fault injection for the rollback commit (issue #5): the
@@ -1811,9 +1817,13 @@ public class MetaEngine {
             archive.remove(replacedId);
             Log.i(TAG, "Feedback revision replaced previous version id=" + replacedId
                 + " (previous version kept as hidden rollback)");
-        } else if (prevId != null && !prevId.equals(pluginId)) {
+        } else if (prevId != null && !prevId.equals(pluginId)
+                && !isHiddenRollbackOfListedEntry(prevId)) {
             // Re-fronting the previous app must keep ITS full metadata too
             // (rollback chain + security status), like switchAfterLoad does.
+            // A build that is currently the HIDDEN rollback version of a
+            // listed entry is NOT re-fronted: that would create a double
+            // reference to the same files (issue #5 review round 9).
             PluginArchive.Entry prevEntry = archive.find(prevId);
             archive.addFront(prevId, prevTitle, prevPrompt, System.currentTimeMillis(),
                 prevLineage,
@@ -1839,7 +1849,7 @@ public class MetaEngine {
             //   4. only then the journal is cleared.
             // Any failure before step 4 keeps the journal, so the next start
             // replays the commit.
-            String restoredStatus = ownVersionStatus(pluginId);
+            String restoredStatus = currentOwnStatus(pluginId, archive.find(rollbackRemovedId));
             if (!writeRollbackJournal(new RollbackJournal(rollbackRemovedId, pluginId,
                     activePluginTitle, activePluginPrompt, activePluginLineage,
                     restoredStatus, rollbackTrusted, readTxSeq()))) {
@@ -1893,11 +1903,23 @@ public class MetaEngine {
                     replacedEntry != null ? replacedEntry.securityStatus : null);
             }
         }
-        // Per-version record of the build that really mounted: it RAN.
+        // Per-version record of the build that really mounted: it RAN. A load
+        // that relied on a HISTORICAL approval (its hash could not be
+        // re-verified against the current sources) is recorded as such -
+        // never as a current approval (issue #1 review round 9).
         PluginArchive.Entry mountedEntry = archive.find(pluginId);
         if (appIsImported(mountedEntry)) {
+            String own = ownVersionStatus(pluginId);
+            boolean reVerified = own != null && own.startsWith("approved:")
+                && mountedEntry != null
+                && own.substring("approved:".length()).equals(currentSourceHash(mountedEntry));
+            if (own != null && own.startsWith("approved:") && !reVerified) {
+                versionReviews.markHistorical(pluginId,
+                    mountedEntry != null ? mountedEntry.securityStatus : null);
+                own = STATUS_HISTORICAL;
+            }
             versionReviews.markRan(pluginId,
-                mountedEntry != null ? mountedEntry.securityStatus : null);
+                mountedEntry != null ? mountedEntry.securityStatus : own);
         }
         // Same-prompt cache: only brand-new generations are recorded
         // (feedback revisions and archive switches are not new prompts).
@@ -1959,14 +1981,18 @@ public class MetaEngine {
     /**
      * Whether an agent build may instantiate the code in this workspace.
      *
-     * <p>Imported code that has NOT passed its FIRST model review must never
-     * be instantiated - neither by the compile-cache hit nor by a fresh
-     * build: {@code PluginLoader.loadPlugin} runs the plugin constructor and
-     * {@code getTitle()} before any UI attach, so gating only the attach is
-     * too late (issue #1 review round 8). Once the app has an approved
-     * version, in-session builds are model-generated code under the user's
-     * own prompting; the persisted version still needs its OWN approval
-     * before the next load (see mayLoadVersion).
+     * <p>STRICT: the code about to be instantiated must carry an approval for
+     * ITS OWN sources. A historical approval of another revision does not
+     * authorize this build - "the app was approved once" is not "this build is
+     * approved before its first execution" (issue #1 review rounds 8/9).
+     * Neither the compile-cache hit nor a fresh build may instantiate
+     * unapproved imported code: {@code PluginLoader.loadPlugin} runs the
+     * plugin constructor and {@code getTitle()} before any UI attach, so
+     * gating only the attach is too late.
+     *
+     * <p>A revision of an imported app therefore cannot be built until its
+     * sources pass the review; opening the app runs that review (the normal
+     * load gate) and the approved sources are compiled and switched.
      *
      * @return null when the build may proceed, otherwise the reason
      */
@@ -1982,16 +2008,25 @@ public class MetaEngine {
         if (owner == null || !appIsImported(owner)) {
             return null;
         }
-        if (hasApprovedVersion(owner)) {
+        String hash;
+        try {
+            hash = SecurityReview.collectSources(workspace).sha256;
+        } catch (Exception e) {
+            Log.w(TAG, "Build gate: sources could not be hashed", e);
+            return "Imported app sources could not be hashed for the security review.";
+        }
+        if (isSourceHashApproved(owner, hash)) {
             return null;
         }
-        return "Imported code has not passed the model security review yet; "
-            + "it must be reviewed before it can be built and run.";
+        return "This code has not passed the model security review yet. Finish the "
+            + "session without building: opening the app runs the mandatory review "
+            + "of these sources first.";
     }
 
-    /** Whether any version of this app carries an approval (its first review passed). */
-    private boolean hasApprovedVersion(PluginArchive.Entry entry) {
-        if (entry.securityStatus != null && entry.securityStatus.startsWith("approved:")) {
+    /** Whether THIS source hash carries an approval for the app's versions. */
+    private boolean isSourceHashApproved(PluginArchive.Entry entry, String hash) {
+        String want = "approved:" + hash;
+        if (want.equals(entry.securityStatus)) {
             return true;
         }
         String[] ids = {entry.id, entry.prevId};
@@ -2000,8 +2035,7 @@ public class MetaEngine {
                 continue;
             }
             VersionReviews.Record record = versionReviews.get(id);
-            if (record != null && record.status != null
-                    && record.status.startsWith("approved:")) {
+            if (record != null && want.equals(record.status)) {
                 return true;
             }
         }
@@ -2070,15 +2104,17 @@ public class MetaEngine {
      *   local app (no foreign code anywhere)        -> may load
      *   this version: pending / no record            -> MUST be reviewed first
      *   this version: approved:&lt;sha256&gt;
-     *       hash matches the current sources         -> may load
+     *       hash matches the current sources         -> may load (re-verified NOW)
      *       superseded AND it ran before             -> may load under the explicit
      *                                                  compatibility rule: this exact
      *                                                  build passed the review and ran;
      *                                                  its sources were replaced by a
      *                                                  newer build, so the hash can no
-     *                                                  longer be re-verified. It is
-     *                                                  never treated as approved.
+     *                                                  longer be re-verified. The load
+     *                                                  is recorded as HISTORICAL - never
+     *                                                  as a current approval.
      *       otherwise (its own sources changed)      -> review first
+     *   this version: approved-historical            -> same compatibility rule only
      *   legacy derived status ("unverified")         -> review first (fail closed)
      *   anything else                                -> review first (fail closed)
      * </pre>
@@ -2113,6 +2149,11 @@ public class MetaEngine {
         if (STATUS_PENDING.equals(status)) {
             return false;
         }
+        if (STATUS_HISTORICAL.equals(status)) {
+            // Approved in the past, not re-verifiable now: the compatibility
+            // rule is the ONLY way it may load.
+            return superseded && ran;
+        }
         if (status.startsWith("approved:")) {
             String reviewedHash = status.substring("approved:".length());
             String currentHash = currentSourceHash(entry);
@@ -2122,13 +2163,32 @@ public class MetaEngine {
             if (superseded && ran) {
                 Log.w(TAG, "Loading superseded version " + versionId
                     + " under the reviewed-and-ran compatibility rule"
-                    + " (its sources were replaced; not treated as approved)");
+                    + " (its sources were replaced; recorded as historical,"
+                    + " not as a current approval)");
                 return true;
             }
             return false;
         }
         // Legacy "unverified" and anything unknown: fail closed.
         return false;
+    }
+
+    /**
+     * The version's own status as it may be WRITTEN: an approval whose hash
+     * cannot be re-verified against the current sources is recorded as
+     * "approved-historical", never as a current "approved:<sha256>" (issue #1
+     * review round 9).
+     */
+    private String currentOwnStatus(String versionId, PluginArchive.Entry entry) {
+        String own = ownVersionStatus(versionId);
+        if (own != null && own.startsWith("approved:") && entry != null) {
+            String reviewed = own.substring("approved:".length());
+            String current = currentSourceHash(entry);
+            if (current == null || !reviewed.equals(current)) {
+                return STATUS_HISTORICAL;
+            }
+        }
+        return own;
     }
 
     /** Durable intent record for the rollback commit (replayed on the next start). */
@@ -2930,15 +2990,6 @@ public class MetaEngine {
         return pluginPrefs.getLong(KEY_TX_SEQ, 0L);
     }
 
-    /** Bumps the transaction sequence for an archive rewrite without an active write. */
-    @android.annotation.SuppressLint("ApplySharedPref")
-    private void bumpTxSeq() {
-        long next = readTxSeq() + 1;
-        // commit() is intentional: the sequence must be durable before any
-        // later journal replay reads it.
-        pluginPrefs.edit().putLong(KEY_TX_SEQ, next).commit();
-    }
-
     private void clearSavedActivePluginId() {
         boolean success = pluginPrefs.edit()
             .remove(KEY_ACTIVE_PLUGIN_ID)
@@ -3330,11 +3381,15 @@ public class MetaEngine {
             String curTitle = activePluginTitle;
             String curPrompt = activePluginPrompt;
             String curLineage = activePluginLineage;
-            if (curId != null && !curId.trim().isEmpty() && !curId.equals(entryId)) {
+            if (curId != null && !curId.trim().isEmpty() && !curId.equals(entryId)
+                    && !isHiddenRollbackOfListedEntry(curId)) {
                 // Re-fronting the current app must preserve its FULL metadata:
                 // a 5-field addFront would drop prevId (killing the rollback
                 // chain) and securityStatus (an imported app would silently
                 // lose its approved state and be re-reviewed every switch).
+                // A build that is currently the HIDDEN rollback version of a
+                // listed entry is NOT re-fronted: that would create a double
+                // reference to the same files (issue #5 review round 9).
                 PluginArchive.Entry curEntry = archive.find(curId);
                 archive.addFront(curId, curTitle, curPrompt,
                     System.currentTimeMillis(), curLineage,
@@ -3439,11 +3494,22 @@ public class MetaEngine {
         archive.delete(pluginId);
         loader.unloadPlugin(pluginId);
         compiler.cleanPlugin(pluginId);
+        // A pending rollback journal that references this build is obsolete:
+        // its target is gone, so nothing may be replayed (issue #5 round 9).
+        dropJournalReferencing(pluginId, rollbackId);
         if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
-            // The hidden previous version belongs to this entry alone.
-            loader.unloadPlugin(rollbackId);
-            compiler.cleanPlugin(rollbackId);
-            Log.i(TAG, "Deleted hidden rollback: " + rollbackId);
+            // The hidden previous version belongs to this entry alone - UNLESS
+            // another entry still references that build (a double reference
+            // left by an unfinished rollback). Cleaning it then would leave
+            // the other entry un-loadable (issue #5 review round 9).
+            if (buildStillReferenced(rollbackId)) {
+                Log.w(TAG, "Kept rollback build " + rollbackId
+                    + ": another entry still references it");
+            } else {
+                loader.unloadPlugin(rollbackId);
+                compiler.cleanPlugin(rollbackId);
+                Log.i(TAG, "Deleted hidden rollback: " + rollbackId);
+            }
         }
         if (lineage != null && !lineage.isEmpty() && !lineageStillReferenced(lineage)) {
             // Stored tokens are never trusted as deletion targets: every
@@ -3458,14 +3524,72 @@ public class MetaEngine {
             clearFeedbackHistory();
         }
         // The deleted build's own review record goes with it (and so does the
-        // hidden rollback version's).
+        // hidden rollback version's - unless another entry still references it).
         versionReviews.remove(pluginId);
-        if (rollbackId != null && !rollbackId.isEmpty()) {
+        if (rollbackId != null && !rollbackId.isEmpty() && !buildStillReferenced(rollbackId)) {
             versionReviews.remove(rollbackId);
         }
-        // The archive was rewritten: a pending rollback journal is superseded.
-        bumpTxSeq();
+        // NOTE: a delete does NOT bump the transaction sequence: only a
+        // successful active-pointer write supersedes a pending rollback
+        // journal. Deleting an unrelated entry must not make a still-needed
+        // active repair disappear (issue #5 review round 9).
         Log.i(TAG, "Deleted plugin: " + pluginId + " wasActive=" + wasActive);
+    }
+
+    /** Whether any archive entry still references this build (as id or prevId). */
+    private boolean buildStillReferenced(String pluginId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return false;
+        }
+        for (PluginArchive.Entry entry : archive.list()) {
+            if (pluginId.equals(entry.id) || pluginId.equals(entry.prevId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether this build is currently the HIDDEN rollback version of a listed
+     * entry. Re-fronting such a build as a visible entry would create a
+     * double reference to the same files (issue #5 review round 9).
+     */
+    private boolean isHiddenRollbackOfListedEntry(String pluginId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return false;
+        }
+        for (PluginArchive.Entry entry : archive.list()) {
+            if (pluginId.equals(entry.prevId) && !pluginId.equals(entry.id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Drops a pending rollback journal that references one of the given builds. */
+    private void dropJournalReferencing(String... ids) {
+        String json = pluginPrefs.getString(KEY_PENDING_ROLLBACK, null);
+        if (json == null || json.isEmpty()) {
+            return;
+        }
+        try {
+            RollbackJournal journal = new Gson().fromJson(json, RollbackJournal.class);
+            if (journal == null) {
+                return;
+            }
+            for (String id : ids) {
+                if (id == null || id.isEmpty()) {
+                    continue;
+                }
+                if (id.equals(journal.removedId) || id.equals(journal.restoredId)) {
+                    Log.w(TAG, "Dropping rollback journal: it references deleted build " + id);
+                    clearRollbackJournal();
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Rollback journal unreadable while deleting", e);
+        }
     }
 
     /** Whether another archive entry still uses this lineage. */

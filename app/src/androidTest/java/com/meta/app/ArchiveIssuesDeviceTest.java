@@ -587,10 +587,11 @@ public class ArchiveIssuesDeviceTest {
             assertNotNull(prevEntry);
             org.junit.Assert.assertNull("Restored version carries no further pointer",
                 prevEntry.prevId);
-            // The restored version keeps its OWN approval - never the failed
-            // version's hash and never a derived status (issue #1 round 7).
-            assertEquals("Restored version keeps its own review state",
-                "approved:" + prevHash, prevEntry.securityStatus);
+            // It was approved in the past for its OWN sources, which are gone:
+            // the load is recorded as HISTORICAL, never as a re-verified
+            // approval (issue #1 review round 9).
+            assertEquals("Restored version is recorded as historically approved",
+                "approved-historical", prevEntry.securityStatus);
             assertTrue("User trust acknowledgement must carry over", prevEntry.trusted);
             assertEquals("Active pointer must be the restored version",
                 prevId, activePrefs(context).getString("active_plugin_id", ""));
@@ -1290,8 +1291,8 @@ public class ArchiveIssuesDeviceTest {
             assertNotNull("The journal must survive", journal);
             org.junit.Assert.assertNull("The failed entry is already removed", tgtAfter);
             assertNotNull("The restored entry is already listed", prevAfter);
-            assertEquals("It keeps its OWN review state",
-                "approved:" + prevHash, prevAfter.securityStatus);
+            assertEquals("It is recorded as historically approved",
+                "approved-historical", prevAfter.securityStatus);
             assertTrue("Its acknowledgement is applied with the atomic write",
                 prevAfter.trusted);
         }
@@ -1562,5 +1563,216 @@ public class ArchiveIssuesDeviceTest {
     @Test
     public void issue5g_seedStaleJournalAfterArchiveWriteFails() throws Exception {
         seedStaleJournalThenSwitch(STALE_ARCHIVE_WRITE_FAILS, "g");
+    }
+
+    // ---------- issue #1g: an unapproved REVISION is not instantiated, old approval or not ----------
+
+    /**
+     * "Old version approved, current revision not approved" (issue #1 review
+     * round 9): a historical approval of another revision does not authorize
+     * this build. Both build paths must refuse before the constructor and
+     * getTitle() run; only an approval of the CURRENT sources lets the build
+     * instantiate.
+     */
+    @Test
+    public void issue1g_revisionNotApprovedIsNotInstantiated() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        com.meta.app.core.VersionReviews reviews = new com.meta.app.core.VersionReviews(context);
+        MetaEngine engine = new MetaEngine(context);
+        String suffix = runSuffix();
+        String entry1 = "plugin_i1g1_" + suffix;
+        String old1 = "plugin_i1gold1_" + suffix;
+        String lineage1 = "lineage_i1g1_" + suffix;
+        String counter1 = "i1g_probe1_" + suffix;
+        String entry2 = "plugin_i1g2_" + suffix;
+        String old2 = "plugin_i1gold2_" + suffix;
+        String lineage2 = "lineage_i1g2_" + suffix;
+        String counter2 = "i1g_probe2_" + suffix;
+        try {
+            // --- fresh build path: an OLD version is approved, the current
+            //     sources are not ---
+            writeWorkspaceSource(context, lineage1, ctorProbeSrc("I1G1OLD" + suffix, counter1));
+            String hashOld1 = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage1)).sha256;
+            // The revision overwrites the workspace sources.
+            writeWorkspaceSource(context, lineage1, ctorProbeSrc("I1G1NEW" + suffix, counter1));
+            archive.addFront(entry1, "I1GOne", "p", System.currentTimeMillis(), lineage1,
+                old1, "approved:" + hashOld1);
+            reviews.put(old1, "approved:" + hashOld1, true, true);
+            String err1 = engine.buildWorkspaceForTest(lineage1);
+            assertNotNull("A revision without its own approval must not be built", err1);
+            assertTrue("The refusal must point at the review: " + err1,
+                err1.contains("review"));
+            assertEquals("Nothing may be instantiated", 0, probeTouches(counter1));
+
+            // --- compile-cache hit path: prime while approved, then revoke ---
+            writeWorkspaceSource(context, lineage2, ctorProbeSrc("I1G2NEW" + suffix, counter2));
+            String hashNew2 = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage2)).sha256;
+            String hashOld2 = "0000000000000000000000000000000000000000000000000000000000000000";
+            archive.addFront(entry2, "I1GTwo", "p", System.currentTimeMillis(), lineage2,
+                old2, "approved:" + hashNew2);
+            reviews.put(old2, "approved:" + hashOld2, true, true);
+            String primed = engine.buildWorkspaceForTest(lineage2);
+            org.junit.Assert.assertNull("The approved build must succeed: " + primed, primed);
+            int afterPriming = probeTouches(counter2);
+            assertTrue("The priming build instantiates", afterPriming >= 2);
+            // Revoke the approval of the CURRENT sources; the old version stays
+            // approved - that must not authorize this build.
+            archive.setSecurityStatus(entry2, "pending");
+            String err2 = engine.buildWorkspaceForTest(lineage2);
+            assertNotNull("The cache-hit build of unapproved sources must be refused", err2);
+            assertEquals("No new instantiation on the cache-hit path",
+                afterPriming, probeTouches(counter2));
+            // Re-approve the current sources: the normal path loads again.
+            archive.setSecurityStatus(entry2, "approved:" + hashNew2);
+            String reapproved = engine.buildWorkspaceForTest(lineage2);
+            org.junit.Assert.assertNull("After re-approval the build loads: " + reapproved,
+                reapproved);
+            assertTrue("The re-approved build instantiates again",
+                probeTouches(counter2) > afterPriming);
+        } finally {
+            engine.destroy();
+            cleanup(context, entry1, entry2, old1, old2);
+            reviews.remove(old1);
+            reviews.remove(old2);
+            new File(System.getProperty("java.io.tmpdir"), counter1).delete();
+            new File(System.getProperty("java.io.tmpdir"), counter2).delete();
+        }
+    }
+
+    // ---------- issue #5h: deleting an UNRELATED entry must not supersede a pending journal ----------
+
+    /**
+     * A rollback whose archive write succeeded but whose ACTIVE write failed
+     * still needs its active repair. Deleting an unrelated, non-foreground
+     * archive entry must not make that repair disappear on the next start
+     * (issue #5 review round 9): only a successful active-pointer write
+     * supersedes a journal.
+     */
+    @Test
+    public void issue5h_seedUnrelatedDeleteKeepsJournal() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        // Created BEFORE the journal exists, so its constructor cannot replay it.
+        MetaEngine deleter = new MetaEngine(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i5")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i5hcur_" + suffix;
+        String tgtId = "plugin_i5htgt_" + suffix;
+        String prevId = "plugin_i5hprev_" + suffix;
+        String otherId = "plugin_i5hother_" + suffix;
+        String curLineage = "lineage_i5hcur_" + suffix;
+        String tgtLineage = "lineage_i5htgt_" + suffix;
+        String prevLineage = "lineage_i5hprev_" + suffix;
+        String otherLineage = "lineage_i5hother_" + suffix;
+        String curMarker = "I5HCUR" + suffix;
+        String prevMarker = "I5HPREV" + suffix;
+        String prevCounter = "i5h_prev_counter";
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i5h_cur_counter"));
+        buildDex(context, tgtId, tgtLineage, okSrc("I5HTGT" + suffix, "i5h_tgt_counter"));
+        buildDex(context, prevId, prevLineage, okSrc(prevMarker, prevCounter));
+        buildDex(context, otherId, otherLineage, okSrc("I5HOTHER" + suffix, "i5h_other_counter"));
+        String hash = SecurityReview.collectSources(
+            Workspace.forLineage(context, tgtLineage)).sha256;
+        String prevHash = SecurityReview.collectSources(
+            Workspace.forLineage(context, prevLineage)).sha256;
+        new com.meta.app.core.VersionReviews(context)
+            .put(prevId, "approved:" + prevHash, true, true);
+        File tgtDex = new File(context.getFilesDir(),
+            "plugins/" + tgtId + "/dex/classes.dex");
+        assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
+        assertTrue("tgt dex deletion failed", tgtDex.delete());
+        archive.addFront(tgtId, "I5HTgt", "p", System.currentTimeMillis(), tgtLineage,
+            prevId, "approved:" + hash);
+        archive.setTrusted(tgtId, true);
+        archive.addFront(otherId, "I5HOther", "p", System.currentTimeMillis(), otherLineage);
+        archive.addFront(curId, "I5HCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I5HCur", "p", curLineage);
+        PluginArchive.Entry tgtEntry = archive.find(tgtId);
+        assertNotNull(tgtEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+
+        // 1. The rollback mounts; only the ACTIVE write fails -> journal kept,
+        //    the archive is already committed.
+        MetaEngine.failActiveWriteForTest = true;
+        try {
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(tgtEntry));
+            waitForMarker(host, prevMarker, 60_000);
+            waitFor(() -> counterValue(context, tgtLineage, prevCounter) >= 1,
+                15_000, "rollback version really mounted");
+        } finally {
+            MetaEngine.failActiveWriteForTest = false;
+        }
+        assertNotNull("The journal must be on disk",
+            activePrefs(context).getString("pending_rollback_commit", null));
+
+        // 2. Delete an UNRELATED, non-foreground entry: the journal must stay
+        //    valid (it is not superseded by an archive-only edit).
+        deleter.deleteArchivedPlugin(otherId);
+        assertNotNull("The journal must survive an unrelated delete",
+            activePrefs(context).getString("pending_rollback_commit", null));
+        org.junit.Assert.assertNull("The unrelated entry is gone", archive.find(otherId));
+        deleter.destroy();
+        // State left in place: after a PID change the replay must still
+        // complete the rollback's ACTIVE repair.
+    }
+
+    // ---------- issue #5i: deleting one entry must not break another that references the same build ----------
+
+    /**
+     * Two entries referencing the same build (a double reference left by an
+     * unfinished rollback): deleting the broken entry must NOT clean the
+     * build's files or review record while another entry still references it,
+     * and that entry must still load (issue #5 review round 9).
+     */
+    @Test
+    public void issue5i_referenceAwareDeleteKeepsSharedBuild() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        String suffix = runSuffix();
+        String brokenId = "plugin_i5ibroken_" + suffix;
+        String sharedId = "plugin_i5ishared_" + suffix;
+        String lineage = "lineage_i5i_" + suffix;
+        String sharedMarker = "I5ISHARED" + suffix;
+        try {
+            buildDex(context, sharedId, lineage, okSrc(sharedMarker, "i5i_shared_counter"));
+            // The broken entry references the shared build as its hidden
+            // rollback; the shared build is ALSO a visible entry.
+            archive.addFront(sharedId, "I5IShared", "p", System.currentTimeMillis(), lineage);
+            archive.addFront(brokenId, "I5IBroken", "p", System.currentTimeMillis(), lineage,
+                sharedId);
+            setActive(context, sharedId, "I5IShared", "p", lineage);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, sharedMarker, 60_000);
+
+            MetaEngine engine = new MetaEngine(context);
+            engine.deleteArchivedPlugin(brokenId);
+            engine.destroy();
+
+            org.junit.Assert.assertNull("The broken entry is gone", archive.find(brokenId));
+            assertNotNull("The shared build stays listed", archive.find(sharedId));
+            assertTrue("Its files must survive the other entry's deletion",
+                new File(context.getFilesDir(),
+                    "plugins/" + sharedId + "/dex/classes.dex").isFile());
+
+            // The surviving entry must still load after a relaunch.
+            HostActivity relaunched = relaunchHost(host);
+            waitForMarker(relaunched, sharedMarker, 60_000);
+        } finally {
+            cleanup(context, brokenId, sharedId);
+            deleteCounter(context, lineage, "i5i_shared_counter");
+        }
     }
 }

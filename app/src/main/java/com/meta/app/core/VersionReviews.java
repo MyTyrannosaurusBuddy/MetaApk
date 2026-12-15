@@ -43,9 +43,12 @@ public class VersionReviews {
         /**
          * null/"" = no foreign code in this build (local generation);
          * "pending" = foreign code that has NOT passed the model review;
-         * "approved:<sha256>" = passed, bound to the reviewed sources.
-         * Legacy derived statuses (e.g. "unverified") are never written any
-         * more and are treated as "no verifiable approval" by the gate.
+         * "approved:<sha256>" = passed AND re-verified against the current
+         * sources; "approved-historical" = it was approved in the past for
+         * its own sources, which are no longer available, so the approval
+         * could NOT be re-verified this time. Legacy derived statuses (e.g.
+         * "unverified") are never written any more and are treated as "no
+         * verifiable approval" by the gate.
          */
         public String status;
         /** This exact build was really mounted at least once. */
@@ -144,7 +147,9 @@ public class VersionReviews {
     /**
      * Marks a version as replaced by a newer build of the same app. When the
      * build has no record yet, one is created from {@code fallbackStatus}
-     * (the archive entry mirror) so its own approval is not lost.
+     * (the archive entry mirror) - WITHOUT run evidence: a legacy version we
+     * never saw mount must not be assumed to have run (issue #1 review
+     * round 9).
      */
     public void markSuperseded(String versionId, String fallbackStatus) {
         if (versionId == null || versionId.isEmpty()) {
@@ -154,10 +159,32 @@ public class VersionReviews {
             Map<String, Record> map = read();
             Record record = map.get(versionId);
             if (record == null) {
-                record = new Record(fallbackStatus, true, true);
+                record = new Record(fallbackStatus, false, true);
                 map.put(versionId, record);
             } else {
                 record.superseded = true;
+            }
+            write(map);
+        }
+    }
+
+    /**
+     * Downgrades a version to "approved-historical": it was approved in the
+     * past for its own sources, which are no longer available, so the
+     * approval could NOT be re-verified this time. The other fields are kept.
+     */
+    public void markHistorical(String versionId, String fallbackStatus) {
+        if (versionId == null || versionId.isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            Map<String, Record> map = read();
+            Record record = map.get(versionId);
+            if (record == null) {
+                record = new Record("approved-historical", false, true);
+                map.put(versionId, record);
+            } else {
+                record.status = "approved-historical";
             }
             write(map);
         }
