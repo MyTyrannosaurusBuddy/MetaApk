@@ -2107,4 +2107,169 @@ public class ArchiveIssuesDeviceTest {
         // State left for the external harness: after a PID change the active
         // repair must still complete to B.
     }
+
+    // ---------- issue #1j: A also fails to mount -> terminal, no second review ----------
+
+    /**
+     * When the reviewed candidate B fails to mount AND the automatic recovery
+     * of the approved A also fails, the recovery is the TERMINAL phase of the
+     * same switch: the failure is reported and B must NOT be executed again
+     * (issue #1 review round 12). Proven by the review count and B's mount
+     * counter.
+     */
+    @Test
+    public void issue1j_bothCandidateAndRecoveryFailIsTerminal() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        com.meta.app.core.VersionReviews reviews = new com.meta.app.core.VersionReviews(context);
+        String suffix = runSuffix();
+        String aId = "plugin_i1ja_" + suffix;
+        String goodId = "plugin_i1jgood_" + suffix;
+        String lineage = "lineage_i1j_" + suffix;
+        String goodLineage = "lineage_i1jgood_" + suffix;
+        String aMarker = "I1JA" + suffix;
+        String bMarker = "I1JB" + suffix;
+        String goodMarker = "I1JGOOD" + suffix;
+        String aCounter = "i1j_a_counter";
+        String bCounter = "i1j_b_counter";
+        try {
+            // A itself fails to MOUNT (it loads and instantiates fine).
+            buildDex(context, aId, lineage, boomSrc(aMarker, aCounter));
+            buildDex(context, goodId, goodLineage, okSrc(goodMarker, "i1j_good_counter"));
+            String hashA = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage)).sha256;
+            archive.addFront(goodId, "I1JGood", "p", System.currentTimeMillis(), goodLineage);
+            archive.addFront(aId, "I1JA", "p", System.currentTimeMillis(), lineage,
+                null, "approved:" + hashA);
+            archive.setTrusted(aId, true);
+            reviews.put(aId, "approved:" + hashA, true, false);
+            setActive(context, goodId, "I1JGood", "p", goodLineage);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, goodMarker, 60_000);
+
+            // The pending revision B also fails to mount.
+            writeWorkspaceSource(context, lineage, boomSrc(bMarker, bCounter));
+            SecurityReview.autoApproveCallsForTest.set(0);
+            SecurityReview.autoApproveForTest = true;
+            try {
+                PluginArchive.Entry entryA = archive.find(aId);
+                final HostActivity openHost = host;
+                onMain(() -> openHost.switchToArchived(entryA));
+                // B mounts once and fails; the recovery mounts A once and fails.
+                waitFor(() -> counterValue(context, lineage, bCounter) == 1
+                        && counterValue(context, lineage, aCounter) == 1,
+                    30_000, "candidate and recovery both mounted once");
+                // Terminal: nothing may be re-opened.
+                Thread.sleep(4000);
+            } finally {
+                SecurityReview.autoApproveForTest = false;
+            }
+            assertEquals("B must not be executed a second time",
+                1, counterValue(context, lineage, bCounter));
+            assertEquals("A's recovery must not be retried either",
+                1, counterValue(context, lineage, aCounter));
+            assertEquals("No second review of the same sources",
+                1, SecurityReview.autoApproveCallsForTest.get());
+            assertTrue("A's DEX must be intact", new File(context.getFilesDir(),
+                "plugins/" + aId + "/dex/classes.dex").isFile());
+            com.meta.app.core.VersionReviews.Record recordA = reviews.get(aId);
+            assertNotNull(recordA);
+            assertEquals("A's approval must not be rewritten",
+                "approved:" + hashA, recordA.status);
+        } finally {
+            SecurityReview.autoApproveForTest = false;
+            cleanup(context, aId, goodId);
+            reviews.remove(aId);
+            deleteCounter(context, lineage, aCounter);
+            deleteCounter(context, lineage, bCounter);
+            deleteCounter(context, goodLineage, "i1j_good_counter");
+        }
+    }
+
+    // ---------- issue #5l: a deleted restore target is never re-registered ----------
+
+    /**
+     * The boundary where the restore target's files are already gone while the
+     * old journal is still visible (a process exit between the file cleanup and
+     * the journal cancellation): the replay must refuse to register a hollow
+     * shell and must not point the active pointer at it (issue #5 review round
+     * 12). The seed leaves exactly that state for the harness.
+     */
+    @Test
+    public void issue5l_seedDeletedRestoreTargetBoundary() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i5")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i5lcur_" + suffix;
+        String aId = "plugin_i5la_" + suffix;
+        String bId = "plugin_i5lb_" + suffix;
+        String curLineage = "lineage_i5lcur_" + suffix;
+        String aLineage = "lineage_i5la_" + suffix;
+        String bLineage = "lineage_i5lb_" + suffix;
+        String curMarker = "I5LCUR" + suffix;
+        String bMarker = "I5LB" + suffix;
+        String bCounter = "i5l_b_counter";
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i5l_cur_counter"));
+        buildDex(context, bId, bLineage, okSrc(bMarker, bCounter));
+        archive.addFront(bId, "I5LB", "p", System.currentTimeMillis(), bLineage);
+        archive.addFront(aId, "I5LA", "p", System.currentTimeMillis(), aLineage, bId);
+        archive.addFront(curId, "I5LCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I5LCur", "p", curLineage);
+        PluginArchive.Entry aEntry = archive.find(aId);
+        assertNotNull(aEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+
+        // 1. A's rollback mounts (archive committed) but the ACTIVE write
+        //    fails -> the journal still needs its active repair.
+        MetaEngine.failActiveWriteForTest = true;
+        try {
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(aEntry));
+            waitForMarker(host, bMarker, 60_000);
+            waitFor(() -> counterValue(context, aLineage, bCounter) >= 1,
+                15_000, "rollback build really mounted");
+        } finally {
+            MetaEngine.failActiveWriteForTest = false;
+        }
+        assertNotNull("The journal must be on disk",
+            activePrefs(context).getString("pending_rollback_commit", null));
+
+        // 2. The BOUNDARY: the restore target's entry AND files are already
+        //    gone while the old journal is still visible (the process died
+        //    between the file cleanup and the journal cancellation).
+        archive.delete(bId);
+        File bDir = new File(context.getFilesDir(), "plugins/" + bId);
+        deleteRecursivelyForTest(bDir);
+        org.junit.Assert.assertFalse("B's files must be gone", new File(context.getFilesDir(),
+            "plugins/" + bId + "/dex/classes.dex").isFile());
+        org.junit.Assert.assertNull("B's entry must be gone", archive.find(bId));
+        assertNotNull("The stale journal must still be visible",
+            activePrefs(context).getString("pending_rollback_commit", null));
+        Thread.sleep(2000);
+        // State left for the external harness: after a PID change B must NOT
+        // be re-registered and the active pointer must not name it.
+    }
+
+    /** Test helper: recursive delete without touching production code. */
+    private static void deleteRecursivelyForTest(File file) {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursivelyForTest(child);
+                }
+            }
+        }
+        file.delete();
+    }
 }

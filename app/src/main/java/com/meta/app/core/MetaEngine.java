@@ -72,6 +72,8 @@ public class MetaEngine {
     /** Test-only: make the next journal / active-pointer write fail (issue #5 round 7). */
     public static volatile boolean failJournalWriteForTest;
     public static volatile boolean failActiveWriteForTest;
+    /** Test-only: make the next journal CLEAR fail (issue #5 round 12). */
+    public static volatile boolean failJournalClearForTest;
     private static final Pattern JAVA_CODE_PATTERN =
         Pattern.compile("<java_code>(.*?)</java_code>", Pattern.DOTALL);
     private static final Pattern JAVA_CODE_BLOCK_PATTERN =
@@ -2267,9 +2269,15 @@ public class MetaEngine {
         return success;
     }
 
-    private void clearRollbackJournal() {
+    private boolean clearRollbackJournal() {
+        if (failJournalClearForTest) {
+            failJournalClearForTest = false;
+            Log.e(TAG, "FAULT-INJECTION: rollback journal clear failed");
+            return false;
+        }
         boolean success = pluginPrefs.edit().remove(KEY_PENDING_ROLLBACK).commit();
         Log.i(TAG, "Rollback journal cleared success=" + success);
+        return success;
     }
 
     /**
@@ -2307,6 +2315,16 @@ public class MetaEngine {
             Log.w(TAG, "Rollback journal superseded by a later committed operation "
                 + "(journal seq=" + journal.txSeq + ", current=" + currentSeq
                 + ") - discarded without replay");
+            clearRollbackJournal();
+            return;
+        }
+        // The restore target may have been DELETED while the journal was still
+        // visible (a process exit between the file cleanup and the journal
+        // cancellation). Never register a hollow shell: without its DEX there
+        // is nothing to restore (issue #5 review round 12).
+        if (!getPluginDexFile(journal.restoredId).exists()) {
+            Log.w(TAG, "Rollback journal target " + journal.restoredId
+                + " no longer exists - dropping the journal without replay");
             clearRollbackJournal();
             return;
         }
@@ -3617,43 +3635,45 @@ public class MetaEngine {
                 feedbackReplacementId = null;
             }
         }
+        // Which builds will really be removed? A build another entry still
+        // references (as id or prevId) stays.
+        boolean selfWillBeRemoved = !isReferencedByOtherEntry(pluginId, pluginId);
+        boolean rollbackWillBeRemoved = rollbackId != null && !rollbackId.isEmpty()
+            && !rollbackId.equals(pluginId)
+            && !isReferencedByOtherEntry(rollbackId, pluginId);
+        // A pending rollback journal that targets a build we are about to remove
+        // must be cancelled DURABLY BEFORE the files go: a process exit in
+        // between would otherwise leave a journal whose target has no DEX, and
+        // the replay would register a hollow shell (issue #5 review round 12).
+        boolean journalCancelled = true;
+        if (selfWillBeRemoved) {
+            journalCancelled &= dropJournalReferencing(pluginId);
+        }
+        if (rollbackWillBeRemoved) {
+            journalCancelled &= dropJournalReferencing(rollbackId);
+        }
+        if (!journalCancelled) {
+            Log.e(TAG, "Rollback journal could not be cancelled - keeping the "
+                + "target files so the transaction stays replayable");
+            selfWillBeRemoved = false;
+            rollbackWillBeRemoved = false;
+        }
         archive.delete(pluginId);
-        // The DELETED build itself may still be referenced by another entry's
-        // prevId (a double reference left by an unfinished rollback): its
-        // files and review record must survive, or that entry's rollback
-        // pointer would point at nothing (issue #5 review round 10).
-        boolean selfStillReferenced = buildStillReferenced(pluginId);
-        if (selfStillReferenced) {
-            Log.w(TAG, "Kept build " + pluginId
-                + ": another entry still references it as its rollback");
-        } else {
+        if (selfWillBeRemoved) {
             loader.unloadPlugin(pluginId);
             compiler.cleanPlugin(pluginId);
+        } else {
+            Log.w(TAG, "Kept build " + pluginId + " (still referenced by another "
+                + "entry, or its journal could not be cancelled)");
         }
-        boolean rollbackKept = rollbackId != null && !rollbackId.isEmpty()
-            && !rollbackId.equals(pluginId) && buildStillReferenced(rollbackId);
         if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
-            // The hidden previous version belongs to this entry alone - UNLESS
-            // another entry still references that build.
-            if (rollbackKept) {
-                Log.w(TAG, "Kept rollback build " + rollbackId
-                    + ": another entry still references it");
-            } else {
+            if (rollbackWillBeRemoved) {
                 loader.unloadPlugin(rollbackId);
                 compiler.cleanPlugin(rollbackId);
                 Log.i(TAG, "Deleted hidden rollback: " + rollbackId);
+            } else {
+                Log.w(TAG, "Kept rollback build " + rollbackId);
             }
-        }
-        // A pending rollback journal is obsolete ONLY when the deletion really
-        // removes one of its targets. A shared prevId (another entry pointing
-        // at the same rollback build) does not cancel the transaction: the
-        // build stays and its active repair must still be replayed (issue #5
-        // review round 11).
-        if (!selfStillReferenced) {
-            dropJournalReferencing(pluginId);
-        }
-        if (rollbackId != null && !rollbackId.isEmpty() && !rollbackKept) {
-            dropJournalReferencing(rollbackId);
         }
         if (lineage != null && !lineage.isEmpty() && !lineageStillReferenced(lineage)) {
             // Stored tokens are never trusted as deletion targets: every
@@ -3670,10 +3690,10 @@ public class MetaEngine {
         // The deleted build's own review record goes with it - unless another
         // entry still references that build (as does the hidden rollback
         // version's record).
-        if (!selfStillReferenced) {
+        if (selfWillBeRemoved) {
             versionReviews.remove(pluginId);
         }
-        if (rollbackId != null && !rollbackId.isEmpty() && !buildStillReferenced(rollbackId)) {
+        if (rollbackWillBeRemoved) {
             versionReviews.remove(rollbackId);
         }
         // NOTE: a delete does NOT bump the transaction sequence: only a
@@ -3689,6 +3709,26 @@ public class MetaEngine {
             return false;
         }
         for (PluginArchive.Entry entry : archive.list()) {
+            if (pluginId.equals(entry.id) || pluginId.equals(entry.prevId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether an entry OTHER than {@code excludedEntryId} still references
+     * this build (as id or prevId) - i.e. whether deleting that entry really
+     * removes the build.
+     */
+    private boolean isReferencedByOtherEntry(String pluginId, String excludedEntryId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return false;
+        }
+        for (PluginArchive.Entry entry : archive.list()) {
+            if (excludedEntryId != null && excludedEntryId.equals(entry.id)) {
+                continue;
+            }
             if (pluginId.equals(entry.id) || pluginId.equals(entry.prevId)) {
                 return true;
             }
@@ -3718,16 +3758,20 @@ public class MetaEngine {
      * builds. Callers pass ONLY builds that are really removed - a shared
      * prevId (another entry pointing at the same rollback build) does not
      * cancel the transaction (issue #5 review round 11).
+     *
+     * @return true when no journal references the builds, or the cancellation
+     *         reached disk; false when the cancellation FAILED (the caller
+     *         must then keep the target's files)
      */
-    private void dropJournalReferencing(String... ids) {
+    private boolean dropJournalReferencing(String... ids) {
         String json = pluginPrefs.getString(KEY_PENDING_ROLLBACK, null);
         if (json == null || json.isEmpty()) {
-            return;
+            return true;
         }
         try {
             RollbackJournal journal = new Gson().fromJson(json, RollbackJournal.class);
             if (journal == null) {
-                return;
+                return true;
             }
             for (String id : ids) {
                 if (id == null || id.isEmpty()) {
@@ -3735,12 +3779,13 @@ public class MetaEngine {
                 }
                 if (id.equals(journal.removedId) || id.equals(journal.restoredId)) {
                     Log.w(TAG, "Dropping rollback journal: it references deleted build " + id);
-                    clearRollbackJournal();
-                    return;
+                    return clearRollbackJournal();
                 }
             }
+            return true;
         } catch (Exception e) {
             Log.w(TAG, "Rollback journal unreadable while deleting", e);
+            return true;
         }
     }
 

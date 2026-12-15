@@ -77,6 +77,9 @@ public final class SecurityReview {
      * compile) without a reachable gateway (issue #1 review round 10).
      */
     public static volatile boolean autoApproveForTest;
+    /** Test-only: how often the auto-approve path was taken. */
+    public static final java.util.concurrent.atomic.AtomicInteger autoApproveCallsForTest =
+        new java.util.concurrent.atomic.AtomicInteger();
 
     /** Collects the workspace sources and runs the review on a worker thread. */
     public static void review(Context context, Workspace workspace, Callback callback) {
@@ -100,6 +103,7 @@ public final class SecurityReview {
             return;
         }
         if (autoApproveForTest) {
+            autoApproveCallsForTest.incrementAndGet();
             Log.w(TAG, "FAULT-INJECTION: security review auto-approved for tests");
             callback.onApproved(sourceHash);
             return;

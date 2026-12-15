@@ -110,6 +110,13 @@ public class HostActivity extends AppCompatActivity
      * re-mount's success and on any switch load error.
      */
     private boolean switchRollbackAttempted;
+    /**
+     * The automatic recovery of the approved persisted version after a failed
+     * candidate mount is the TERMINAL phase of the same switch: when it also
+     * fails, the failure is reported and nothing is re-opened - re-opening
+     * would review and build the same candidate again (issue #1 round 12).
+     */
+    private boolean candidateRecoveryActive;
     /** Whether the current app was swept into the archive animation at generation start (restored on failure/cancel). */
     private boolean pluginDetachedForGeneration;
     private boolean agentPreviewActive;
@@ -1730,6 +1737,8 @@ public class HostActivity extends AppCompatActivity
                     setStatusText(getString(R.string.status_switch_rollback),
                         R.color.success);
                 }
+                // The candidate recovery completed: this switch is over.
+                candidateRecoveryActive = false;
             }
         } catch (Throwable t) {
             if (metaEngine != null) {
@@ -1741,7 +1750,16 @@ public class HostActivity extends AppCompatActivity
                     // (issue #2).
                     String candidateOf = metaEngine.pendingRevisionTarget(plugin);
                     metaEngine.abortPendingPlugin(plugin);
-                    if (candidateOf != null && !candidateOf.isEmpty()) {
+                    if (candidateRecoveryActive) {
+                        // The automatic recovery of the approved version is the
+                        // TERMINAL phase of this switch: its failure is reported
+                        // as-is. Re-opening anything would review and build the
+                        // same candidate again (issue #1 review round 12).
+                        Log.w(TAG, "Candidate recovery mount failed; reporting "
+                            + "the failure without re-running the candidate");
+                        candidateRecoveryActive = false;
+                        switchRollbackAttempted = false;
+                    } else if (candidateOf != null && !candidateOf.isEmpty()) {
                         // A REVIEWED CANDIDATE failed to mount: go back to the
                         // approved persisted version DIRECTLY. Re-opening it
                         // would start the same review of the same sources
@@ -1749,6 +1767,7 @@ public class HostActivity extends AppCompatActivity
                         String errorSummary = PluginRuntimeGuard.summarize(t);
                         setStatusText(getString(R.string.status_switch_failed,
                             errorSummary), R.color.error);
+                        candidateRecoveryActive = true;
                         metaEngine.remountPersistedVersion(candidateOf,
                             new MetaEngine.RestoreCallback() {
                                 @Override
@@ -1763,6 +1782,7 @@ public class HostActivity extends AppCompatActivity
 
                                 @Override
                                 public void onError(String message) {
+                                    candidateRecoveryActive = false;
                                     state = HostState.IDLE;
                                     progressBar.setVisibility(View.GONE);
                                     pluginContainer.setVisibility(View.GONE);
@@ -1774,32 +1794,33 @@ public class HostActivity extends AppCompatActivity
                                 }
                             });
                         return;
+                    } else {
+                        String previousId = metaEngine.getActivePluginId();
+                        PluginArchive.Entry previousEntry = previousId != null
+                            && !previousId.isEmpty()
+                            ? metaEngine.getArchivedPlugin(previousId) : null;
+                        if (previousEntry != null && !switchRollbackAttempted
+                                && !isBusy()) {
+                            // First mount failure of this switch: attempt ONE
+                            // re-mount of the previous app. state is IDLE here
+                            // (attachPlugin cleared it before mounting), so
+                            // switchToArchived's own isBusy() guard lets it
+                            // through and sets SWITCHING itself - pre-setting
+                            // SWITCHING here would trip that guard and the
+                            // re-mount would be silently rejected (review round
+                            // 3 caught this exact bug).
+                            switchRollbackAttempted = true;
+                            String errorSummary = PluginRuntimeGuard.summarize(t);
+                            setStatusText(getString(R.string.status_switch_failed,
+                                errorSummary), R.color.error);
+                            switchToArchived(previousEntry);
+                            return;
+                        }
+                        // No previous app, the re-mount already failed once, or
+                        // the host is busy (e.g. a resumed generation): stop here
+                        // and show the real failure below instead of looping.
+                        switchRollbackAttempted = false;
                     }
-                    String previousId = metaEngine.getActivePluginId();
-                    PluginArchive.Entry previousEntry = previousId != null
-                        && !previousId.isEmpty()
-                        ? metaEngine.getArchivedPlugin(previousId) : null;
-                    if (previousEntry != null && !switchRollbackAttempted
-                            && !isBusy()) {
-                        // First mount failure of this switch: attempt ONE
-                        // re-mount of the previous app. state is IDLE here
-                        // (attachPlugin cleared it before mounting), so
-                        // switchToArchived's own isBusy() guard lets it
-                        // through and sets SWITCHING itself - pre-setting
-                        // SWITCHING here would trip that guard and the
-                        // re-mount would be silently rejected (review round
-                        // 3 caught this exact bug).
-                        switchRollbackAttempted = true;
-                        String errorSummary = PluginRuntimeGuard.summarize(t);
-                        setStatusText(getString(R.string.status_switch_failed,
-                            errorSummary), R.color.error);
-                        switchToArchived(previousEntry);
-                        return;
-                    }
-                    // No previous app, the re-mount already failed once, or
-                    // the host is busy (e.g. a resumed generation): stop here
-                    // and show the real failure below instead of looping.
-                    switchRollbackAttempted = false;
                 } else {
                     metaEngine.discardPlugin(plugin);
                 }
