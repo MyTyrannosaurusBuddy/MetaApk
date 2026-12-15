@@ -170,8 +170,9 @@ public class VersionReviews {
 
     /**
      * Downgrades a version to "approved-historical": it was approved in the
-     * past for its own sources, which are no longer available, so the
-     * approval could NOT be re-verified this time. The other fields are kept.
+     * past for its own sources, which a newer build has replaced, so the
+     * approval can no longer be re-verified. Only an existing approval is
+     * downgraded - a version without one is left alone.
      */
     public void markHistorical(String versionId, String fallbackStatus) {
         if (versionId == null || versionId.isEmpty()) {
@@ -180,6 +181,10 @@ public class VersionReviews {
         synchronized (LOCK) {
             Map<String, Record> map = read();
             Record record = map.get(versionId);
+            String status = record != null ? record.status : fallbackStatus;
+            if (status == null || !status.startsWith("approved:")) {
+                return;
+            }
             if (record == null) {
                 record = new Record("approved-historical", false, true);
                 map.put(versionId, record);

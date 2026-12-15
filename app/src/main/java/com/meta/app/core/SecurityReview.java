@@ -71,6 +71,13 @@ public final class SecurityReview {
             + "Output ONLY one JSON object and nothing else:\n"
             + "{\"verdict\": \"PASS\"}  OR  {\"verdict\": \"BLOCK\", \"reason\": \"one short sentence\"}";
 
+    /**
+     * Test-only: approve the collected sources without calling the model, so
+     * device tests can drive the real review entry (open -> approved ->
+     * compile) without a reachable gateway (issue #1 review round 10).
+     */
+    public static volatile boolean autoApproveForTest;
+
     /** Collects the workspace sources and runs the review on a worker thread. */
     public static void review(Context context, Workspace workspace, Callback callback) {
         final String sources;
@@ -90,6 +97,11 @@ public final class SecurityReview {
         }
         if (sources.trim().isEmpty()) {
             callback.onError("No source files to review");
+            return;
+        }
+        if (autoApproveForTest) {
+            Log.w(TAG, "FAULT-INJECTION: security review auto-approved for tests");
+            callback.onApproved(sourceHash);
             return;
         }
         LlmConfig config = new LlmConfig(context);

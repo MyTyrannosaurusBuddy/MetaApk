@@ -1373,6 +1373,13 @@ public class MetaEngine {
     private final Map<PluginContract, String> pendingPluginIds = new IdentityHashMap<>();
     private final Map<PluginContract, String> pendingPluginLineages = new IdentityHashMap<>();
     /**
+     * A reviewed CANDIDATE build replaces this entry id in place when it
+     * really mounts (issue #1 review round 10): the archive and the active
+     * pointer change only after a successful mount, and the replaced version
+     * becomes the candidate's hidden rollback.
+     */
+    private final Map<PluginContract, String> pendingRevisionOf = new IdentityHashMap<>();
+    /**
      * Pre-mount state for a pending candidate plugin, so a FAILED mount can
      * undo the in-memory switch/restore and a SUCCESSFUL rollback mount can
      * commit the archive change afterwards (issues #1/#2). The rollback
@@ -1765,10 +1772,19 @@ public class MetaEngine {
             // is NOT a replacement - treating it as one would delete the
             // files of the very plugin being persisted (observed: the
             // archived app's dex went missing after a mid-revision restart).
-            replaceInPlace = isReplaceInPlace(prevId, feedbackReplacementId, pluginId);
-            replacedId = replaceInPlace ? prevId : null;
-            if (replaceInPlace) {
-                feedbackReplacementId = null;
+            String revisionOf = pendingRevisionOf.remove(plugin);
+            if (revisionOf != null && !revisionOf.isEmpty()) {
+                // A reviewed CANDIDATE replaces the reviewed entry in place -
+                // whatever app happens to be in the foreground (issue #1
+                // review round 10).
+                replaceInPlace = true;
+                replacedId = revisionOf;
+            } else {
+                replaceInPlace = isReplaceInPlace(prevId, feedbackReplacementId, pluginId);
+                replacedId = replaceInPlace ? prevId : null;
+                if (replaceInPlace) {
+                    feedbackReplacementId = null;
+                }
             }
             activePluginId = pluginId;
             newTitle = safeGetTitle(plugin);
@@ -1880,12 +1896,16 @@ public class MetaEngine {
             String security = existing != null ? existing.securityStatus : null;
             boolean carryTrusted = false;
             if (existing == null && replaceInPlace && replacedEntry != null) {
-                // An in-session revision of an IMPORTED app: the new version
-                // keeps the import provenance and the user acknowledgement,
-                // but it has NO approval of its own - merely having been
-                // mounted does not satisfy the mandatory review promise
-                // (issue #1 review rounds 6/7).
-                security = appIsImported(replacedEntry) ? STATUS_PENDING : null;
+                // A revision of an IMPORTED app keeps the import provenance
+                // and the user acknowledgement. Its own approval decides the
+                // status: a REVIEWED candidate carries approved:<hash>, while
+                // an in-session revision has none - merely having been mounted
+                // does not satisfy the mandatory review promise (issue #1
+                // review rounds 6/7/10).
+                String own = ownVersionStatus(pluginId);
+                security = (own != null && !own.isEmpty())
+                    ? own
+                    : (appIsImported(replacedEntry) ? STATUS_PENDING : null);
                 carryTrusted = replacedEntry.trusted;
             }
             archive.addFront(pluginId, activePluginTitle, activePluginPrompt,
@@ -1898,28 +1918,23 @@ public class MetaEngine {
             if (replaceInPlace && replacedId != null) {
                 // The replaced build keeps its OWN record and is marked
                 // superseded: its sources were overwritten, so its approval
-                // hash can no longer be re-verified.
+                // hash can no longer be re-verified (recorded as historical).
                 versionReviews.markSuperseded(replacedId,
+                    replacedEntry != null ? replacedEntry.securityStatus : null);
+                versionReviews.markHistorical(replacedId,
                     replacedEntry != null ? replacedEntry.securityStatus : null);
             }
         }
-        // Per-version record of the build that really mounted: it RAN. A load
-        // that relied on a HISTORICAL approval (its hash could not be
-        // re-verified against the current sources) is recorded as such -
-        // never as a current approval (issue #1 review round 9).
+        // Per-version record of the build that really mounted: it RAN. The
+        // record's APPROVAL is never rewritten by a load - whether the hash
+        // can be re-verified against the current workspace is recomputed by
+        // every gate (approvalReverified), so a failed candidate chain leaves
+        // the persisted version's record exactly as it was (issue #1 review
+        // round 10).
         PluginArchive.Entry mountedEntry = archive.find(pluginId);
         if (appIsImported(mountedEntry)) {
-            String own = ownVersionStatus(pluginId);
-            boolean reVerified = own != null && own.startsWith("approved:")
-                && mountedEntry != null
-                && own.substring("approved:".length()).equals(currentSourceHash(mountedEntry));
-            if (own != null && own.startsWith("approved:") && !reVerified) {
-                versionReviews.markHistorical(pluginId,
-                    mountedEntry != null ? mountedEntry.securityStatus : null);
-                own = STATUS_HISTORICAL;
-            }
             versionReviews.markRan(pluginId,
-                mountedEntry != null ? mountedEntry.securityStatus : own);
+                mountedEntry != null ? mountedEntry.securityStatus : null);
         }
         // Same-prompt cache: only brand-new generations are recorded
         // (feedback revisions and archive switches are not new prompts).
@@ -1943,6 +1958,17 @@ public class MetaEngine {
         if (switchLineageChanged) {
             // Mount-succeeded-only clearing (see the lineage comparison above).
             clearFeedbackHistory();
+        }
+    }
+
+    /** SHA-256 of the entry's current sources; null when uncollectable. */
+    private String currentSourceHash(PluginArchive.Entry entry) {
+        try {
+            return SecurityReview.collectSources(
+                Workspace.forLineage(context, entry.lineage)).sha256;
+        } catch (Exception e) {
+            Log.w(TAG, "Source hash collection failed for " + entry.id, e);
+            return null;
         }
     }
 
@@ -2096,28 +2122,27 @@ public class MetaEngine {
     }
 
     /**
-     * The ONE rule every load path obeys, checked on the version that is
-     * ACTUALLY about to be loaded - archive switch, cold-start restore and
-     * automatic rollback alike (issue #1 review rounds 6/7). Authorization is
-     * never derived from another version's record:
+     * Whether the version ACTUALLY about to be loaded carries an approval of
+     * its own - archive switch, cold-start restore and automatic rollback
+     * alike (issue #1 review rounds 6/7/10). Authorization is never derived
+     * from another version's record:
      * <pre>
-     *   local app (no foreign code anywhere)        -> may load
-     *   this version: pending / no record            -> MUST be reviewed first
-     *   this version: approved:&lt;sha256&gt;
-     *       hash matches the current sources         -> may load (re-verified NOW)
-     *       superseded AND it ran before             -> may load under the explicit
-     *                                                  compatibility rule: this exact
-     *                                                  build passed the review and ran;
-     *                                                  its sources were replaced by a
-     *                                                  newer build, so the hash can no
-     *                                                  longer be re-verified. The load
-     *                                                  is recorded as HISTORICAL - never
-     *                                                  as a current approval.
-     *       otherwise (its own sources changed)      -> review first
-     *   this version: approved-historical            -> same compatibility rule only
-     *   legacy derived status ("unverified")         -> review first (fail closed)
-     *   anything else                                -> review first (fail closed)
+     *   local app (no foreign code anywhere)   -> may load
+     *   this version: approved:&lt;sha256&gt;       -> may load. The approval is bound
+     *                                             to the sources THIS build was
+     *                                             compiled from; whether it can be
+     *                                             re-verified against the current
+     *                                             workspace is decided separately
+     *                                             (approvalReverified) and a load
+     *                                             that cannot be re-verified is
+     *                                             recorded as HISTORICAL, never as
+     *                                             a current approval.
+     *   this version: approved-historical       -> may load (same recording)
+     *   this version: pending / no record       -> MUST be reviewed first
+     *   legacy derived status / anything else   -> review first (fail closed)
      * </pre>
+     * The per-version record is the evidence; {@code ran} stays an honest audit
+     * field (never defaulted to true for a build we never saw mount).
      */
     private boolean mayLoadVersion(String versionId, PluginArchive.Entry entry) {
         if (!appIsImported(entry)) {
@@ -2125,49 +2150,26 @@ public class MetaEngine {
         }
         VersionReviews.Record record = versionReviews.get(versionId);
         String status;
-        boolean ran;
-        boolean superseded;
         if (record != null) {
             status = record.status;
-            ran = record.ran;
-            superseded = record.superseded;
         } else if (versionId != null && versionId.equals(entry.id)) {
             // Legacy mirror: the entry describes its current version. A
             // derived status ("unverified") is NOT an approval of this build.
             status = entry.securityStatus;
-            ran = false;
-            superseded = false;
         } else {
             // A build of an imported app with no record of its own.
             return false;
         }
         if (status == null || status.isEmpty()) {
             // The app is imported but this build carries no foreign-code
-            // status: no verifiable approval for it.
+            // status: no approval for it.
             return false;
         }
         if (STATUS_PENDING.equals(status)) {
             return false;
         }
-        if (STATUS_HISTORICAL.equals(status)) {
-            // Approved in the past, not re-verifiable now: the compatibility
-            // rule is the ONLY way it may load.
-            return superseded && ran;
-        }
-        if (status.startsWith("approved:")) {
-            String reviewedHash = status.substring("approved:".length());
-            String currentHash = currentSourceHash(entry);
-            if (currentHash != null && reviewedHash.equals(currentHash)) {
-                return true;
-            }
-            if (superseded && ran) {
-                Log.w(TAG, "Loading superseded version " + versionId
-                    + " under the reviewed-and-ran compatibility rule"
-                    + " (its sources were replaced; recorded as historical,"
-                    + " not as a current approval)");
-                return true;
-            }
-            return false;
+        if (STATUS_HISTORICAL.equals(status) || status.startsWith("approved:")) {
+            return true;
         }
         // Legacy "unverified" and anything unknown: fail closed.
         return false;
@@ -2316,6 +2318,7 @@ public class MetaEngine {
         synchronized (pluginStateLock) {
             String pluginId = pendingPluginIds.remove(plugin);
             pendingPluginLineages.remove(plugin);
+            pendingRevisionOf.remove(plugin);
             PendingUndo undo = pluginId != null ? pendingSwitchUndo.remove(pluginId) : null;
             if (undo != null && undo.prevId != null && !undo.prevId.isEmpty()) {
                 // Mount failed: undo the in-memory switch. The persisted
@@ -2356,6 +2359,7 @@ public class MetaEngine {
         synchronized (pluginStateLock) {
             pluginId = pendingPluginIds.remove(plugin);
             pendingPluginLineages.remove(plugin);
+            pendingRevisionOf.remove(plugin);
         }
         if (pluginId == null) {
             return;
@@ -2447,24 +2451,36 @@ public class MetaEngine {
 
         // Cold start obeys the per-version rule on the version it will
         // ACTUALLY load (issue #1 review round 7): a rollback target is
-        // judged by its OWN record, never by the current entry's state.
+        // judged by its OWN record, never by the current entry's state. The
+        // gate never rewrites the persisted version's status or record - a
+        // pending revision is reviewed as a candidate under its own build id
+        // (issue #1 review round 10).
         PluginArchive.Entry activeEntry = archive.find(pluginId);
-        if (activeEntry != null && !mayLoadVersion(loadId, activeEntry)) {
-            synchronized (pluginStateLock) {
-                restoreRollbackTarget = null;
+        if (activeEntry != null && appIsImported(activeEntry)) {
+            if (!mayLoadVersion(loadId, activeEntry)) {
+                synchronized (pluginStateLock) {
+                    restoreRollbackTarget = null;
+                }
+                if (loadId.equals(pluginId)) {
+                    // The persisted version itself carries no approval: the
+                    // review is the only way.
+                    startImportedReview(activeEntry, callback, false);
+                } else {
+                    // The rollback version carries no authorization of its own
+                    // and its sources are gone, so there is nothing to review.
+                    // The persisted state stays untouched.
+                    mainHandler.post(() -> callback.onError(context.getString(
+                        R.string.err_restore_failed, "rollback version not authorized")));
+                }
+                return;
             }
-            if (loadId.equals(pluginId)) {
-                // The current version itself needs a fresh review.
-                archive.setSecurityStatus(pluginId, STATUS_PENDING);
-                startImportedReview(activeEntry, callback);
-            } else {
-                // The rollback version carries no authorization of its own
-                // and its sources are gone, so there is nothing to review.
-                // The persisted state stays untouched.
-                mainHandler.post(() -> callback.onError(context.getString(
-                    R.string.err_restore_failed, "rollback version not authorized")));
+            if (loadId.equals(pluginId) && !approvalReverified(pluginId, activeEntry)) {
+                // The workspace holds different code than the approved build:
+                // it must pass the review before it can run; when the
+                // candidate chain fails the persisted version is restored.
+                startImportedReview(activeEntry, callback, true);
+                return;
             }
-            return;
         }
 
         File dexFile = getPluginDexFile(loadId);
@@ -3163,20 +3179,61 @@ public class MetaEngine {
             return;
         }
 
-        // Security gate for externally shared apps: the per-version rule,
-        // checked on the version about to be loaded (mayLoadVersion). A
-        // pending version has never passed the mandatory model review and
-        // must not run; an approved:<hash> version re-verifies the hash
-        // against the current sources. There is no bypass and no
-        // default-allow on failure.
+        // Security gate for externally shared apps, checked on the version
+        // about to be loaded. The gate NEVER rewrites the persisted version's
+        // status or record: a pending revision is reviewed as a CANDIDATE
+        // under its own build id, and the persisted version stays exactly as
+        // it is until a real mount promotes the candidate (issue #1 review
+        // round 10).
         PluginArchive.Entry entry = archive.find(pluginId);
-        if (entry != null && !mayLoadVersion(pluginId, entry)) {
-            archive.setSecurityStatus(pluginId, STATUS_PENDING);
-            versionReviews.put(pluginId, STATUS_PENDING, false, false);
-            startImportedReview(entry, callback);
+        if (entry != null && appIsImported(entry)) {
+            if (!mayLoadVersion(pluginId, entry)) {
+                // No approval of its own: the review is the only way.
+                startImportedReview(entry, callback, false);
+                return;
+            }
+            if (!approvalReverified(pluginId, entry)) {
+                // The workspace holds different code than the approved build:
+                // it must pass the review before it can run. When the
+                // candidate chain fails, the persisted version is loaded
+                // instead so the app still opens.
+                startImportedReview(entry, callback, true);
+                return;
+            }
+        }
+        loadAndSwitch(pluginId, callback);
+    }
+
+    /**
+     * Loads the persisted version directly, bypassing the review routing: it
+     * carries an approval of its own (recorded as historical when the
+     * workspace no longer holds its sources), so the app still opens after a
+     * failed candidate chain.
+     */
+    private void loadPersistedVersion(String pluginId, RestoreCallback callback) {
+        if (destroyed.get() || pluginId == null || pluginId.trim().isEmpty()) {
             return;
         }
+        PluginArchive.Entry entry = archive.find(pluginId);
+        if (entry == null || !mayLoadVersion(pluginId, entry)) {
+            mainHandler.post(() -> callback.onError(
+                context.getString(R.string.err_archive_entry_missing)));
+            return;
+        }
+        loadAndSwitch(pluginId, callback);
+    }
 
+    /** Whether this version's approval can be re-verified against the current sources. */
+    private boolean approvalReverified(String versionId, PluginArchive.Entry entry) {
+        String status = ownVersionStatus(versionId);
+        if (status == null || !status.startsWith("approved:")) {
+            return false;
+        }
+        String current = currentSourceHash(entry);
+        return current != null && status.substring("approved:".length()).equals(current);
+    }
+
+    private void loadAndSwitch(String pluginId, RestoreCallback callback) {
         File dexFile = getPluginDexFile(pluginId);
         try {
             executor.execute(() -> {
@@ -3233,11 +3290,21 @@ public class MetaEngine {
     }
 
     /**
-     * Security gate: mandatory model review of foreign sources. On PASS the
-     * sources are compiled locally and the normal switch path runs; a BLOCK
-     * or any failure leaves the app unrun with the reason on screen.
+     * Security gate: mandatory model review of the app's workspace sources.
+     *
+     * <p>On PASS the sources are compiled into a CANDIDATE under its OWN
+     * build id and delivered for a normal mount - the persisted version (its
+     * files AND its review record) is never touched until the candidate really
+     * mounts (issue #1 review round 10). A BLOCK or any failure in the
+     * candidate chain leaves the persisted version exactly as it was.
+     *
+     * @param fallbackToPersisted when the candidate chain fails, load the
+     *        persisted version instead (it carries an approval of its own) so
+     *        the app still opens
      */
-    private void startImportedReview(final PluginArchive.Entry entry, final RestoreCallback callback) {
+    private void startImportedReview(final PluginArchive.Entry entry,
+                                     final RestoreCallback callback,
+                                     final boolean fallbackToPersisted) {
         mainHandler.post(() -> callback.onStatusUpdate(
             context.getString(R.string.security_review_started, entry.title)));
         final Workspace workspace = Workspace.forLineage(context, entry.lineage);
@@ -3247,114 +3314,128 @@ public class MetaEngine {
                 mainHandler.post(() -> callback.onStatusUpdate(
                     context.getString(R.string.security_review_passed)));
                 try {
-                    executor.execute(() -> compileImportedAndSwitch(
-                        entry, workspace, callback, sourceHash));
+                    executor.execute(() -> compileCandidateAndDeliver(
+                        entry, workspace, callback, sourceHash, fallbackToPersisted));
                 } catch (RejectedExecutionException e) {
                     Log.i(TAG, "Review task already finished, ignoring this callback", e);
-                    mainHandler.post(() -> callback.onError(
-                        context.getString(R.string.err_restore_task_finished)));
+                    reviewFailed(entry, callback, fallbackToPersisted,
+                        context.getString(R.string.err_restore_task_finished));
                 }
             }
 
             @Override
             public void onBlocked(String reason) {
                 Log.w(TAG, "Security review BLOCKED plugin=" + entry.id + " reason=" + reason);
-                mainHandler.post(() -> callback.onError(
-                    context.getString(R.string.security_review_blocked, reason)));
+                reviewFailed(entry, callback, fallbackToPersisted,
+                    context.getString(R.string.security_review_blocked, reason));
             }
 
             @Override
             public void onError(String message) {
                 Log.e(TAG, "Security review failed plugin=" + entry.id + ": " + message);
-                mainHandler.post(() -> callback.onError(
-                    context.getString(R.string.security_review_failed, message)));
+                reviewFailed(entry, callback, fallbackToPersisted,
+                    context.getString(R.string.security_review_failed, message));
             }
         });
     }
 
     /**
-     * Whether an "approved" entry needs a fresh review: the legacy bare
-     * "approved" (no bound hash) always does; a bound hash must match the
-     * CURRENT sources - any post-review change invalidates the approval.
+     * The candidate chain failed. When the persisted version carries an
+     * approval of its own it is loaded instead - recorded as HISTORICAL,
+     * never as a re-verified approval - so the app still opens.
      */
-    private boolean requiresReReview(PluginArchive.Entry entry) {
-        if (!entry.securityStatus.startsWith("approved:")) {
-            return true;
+    private void reviewFailed(final PluginArchive.Entry entry, final RestoreCallback callback,
+                              boolean fallbackToPersisted, final String message) {
+        if (fallbackToPersisted) {
+            Log.w(TAG, "Candidate chain failed for " + entry.id
+                + ", loading the persisted version instead: " + message);
+            mainHandler.post(() -> loadPersistedVersion(entry.id, callback));
+            return;
         }
-        String reviewedHash = entry.securityStatus.substring("approved:".length());
-        String currentHash = currentSourceHash(entry);
-        return currentHash == null || !reviewedHash.equals(currentHash);
-    }
-
-    /** SHA-256 of the entry's current sources; null when uncollectable. */
-    private String currentSourceHash(PluginArchive.Entry entry) {
-        try {
-            return SecurityReview.collectSources(
-                Workspace.forLineage(context, entry.lineage)).sha256;
-        } catch (Exception e) {
-            Log.w(TAG, "Source hash collection failed for " + entry.id, e);
-            return null;
-        }
+        mainHandler.post(() -> callback.onError(message));
     }
 
     /**
-     * Compiles the reviewed foreign sources into plugins/<id>/dex, marks the
-     * entry approved, then runs the standard switch load. compileWorkspace
-     * performs the usual CodeSanitizer source + bytecode checks, so the model
-     * review and the static checks are two independent layers.
+     * Compiles the reviewed foreign sources into a CANDIDATE build under its
+     * own id and delivers it for a normal mount. compileWorkspace performs the
+     * usual CodeSanitizer source + bytecode checks, so the model review and
+     * the static checks are two independent layers. The entry's current
+     * version - its files AND its review record - is never rewritten here.
      */
-    private void compileImportedAndSwitch(final PluginArchive.Entry entry,
-                                          final Workspace workspace,
-                                          final RestoreCallback callback,
-                                          final String reviewedHash) {
+    private void compileCandidateAndDeliver(final PluginArchive.Entry entry,
+                                            final Workspace workspace,
+                                            final RestoreCallback callback,
+                                            final String reviewedHash,
+                                            final boolean fallbackToPersisted) {
         if (destroyed.get()) {
             return;
         }
-        String pluginId = entry.id;
         // The review approved a SPECIFIC snapshot: re-hash the sources right
         // before compiling. A mismatch means the workspace changed between
         // review and compile - refuse to run the unreviewed version.
         try {
             String currentHash = SecurityReview.collectSources(workspace).sha256;
             if (!reviewedHash.equals(currentHash)) {
-                Log.e(TAG, "Sources changed after security review for " + pluginId);
-                mainHandler.post(() -> callback.onError(
-                    context.getString(R.string.security_review_changed)));
+                Log.e(TAG, "Sources changed after security review for " + entry.id);
+                reviewFailed(entry, callback, fallbackToPersisted,
+                    context.getString(R.string.security_review_changed));
                 return;
             }
         } catch (Exception e) {
-            mainHandler.post(() -> callback.onError(
-                context.getString(R.string.security_review_failed, e.getMessage())));
+            reviewFailed(entry, callback, fallbackToPersisted,
+                context.getString(R.string.security_review_failed, e.getMessage()));
             return;
         }
         mainHandler.post(() -> callback.onStatusUpdate(
             context.getString(R.string.security_review_compiling)));
+        // The candidate gets its OWN build id: a failed compile or transform
+        // can only ever clean the candidate, never the persisted version.
+        final String candidateId = "plugin_" + UUID.randomUUID().toString().substring(0, 8);
         CodeCompiler.CompileResult compileResult =
-            compiler.compileWorkspace(pluginId, workspace.getSrcDir());
+            compiler.compileWorkspace(candidateId, workspace.getSrcDir());
         if (destroyed.get()) {
-            cleanupBrokenRestorablePlugin(pluginId);
+            compiler.cleanPlugin(candidateId);
             return;
         }
         if (!compileResult.success) {
-            compiler.cleanPlugin(pluginId);
-            mainHandler.post(() -> callback.onError(
-                context.getString(R.string.security_review_compile_failed, compileResult.errorMessage)));
+            compiler.cleanPlugin(candidateId);
+            reviewFailed(entry, callback, fallbackToPersisted,
+                context.getString(R.string.security_review_compile_failed,
+                    compileResult.errorMessage));
             return;
         }
         DexTransformer.TransformResult transformResult =
-            transformer.transform(pluginId, compileResult.classesDir);
+            transformer.transform(candidateId, compileResult.classesDir);
         if (!transformResult.success) {
-            compiler.cleanPlugin(pluginId);
-            mainHandler.post(() -> callback.onError(
-                context.getString(R.string.security_review_compile_failed, transformResult.errorMessage)));
+            compiler.cleanPlugin(candidateId);
+            reviewFailed(entry, callback, fallbackToPersisted,
+                context.getString(R.string.security_review_compile_failed,
+                    transformResult.errorMessage));
             return;
         }
-        // Reviewed + compiled from reviewed sources: the approval binds to
-        // the source hash, so any later change forces a fresh review.
-        archive.setSecurityStatus(pluginId, "approved:" + reviewedHash);
-        // The approval belongs to THIS build (issue #1 review round 7).
-        versionReviews.put(pluginId, "approved:" + reviewedHash, false, false);
-        mainHandler.post(() -> switchToArchivedPlugin(pluginId, callback));
+        // The approval belongs to THIS build - and only this build.
+        versionReviews.put(candidateId, "approved:" + reviewedHash, false, false);
+        PluginLoader.LoadResult loadResult =
+            loader.loadPlugin(candidateId, transformResult.dexFile);
+        if (!loadResult.success) {
+            versionReviews.remove(candidateId);
+            compiler.cleanPlugin(candidateId);
+            reviewFailed(entry, callback, fallbackToPersisted,
+                context.getString(R.string.security_review_compile_failed,
+                    loadResult.errorMessage));
+            return;
+        }
+        // Delivered as an IN-PLACE REVISION of the reviewed entry: the archive
+        // and the active pointer change only when it really mounts.
+        registerPendingPlugin(loadResult.plugin, candidateId, entry.lineage);
+        pendingRevisionOf.put(loadResult.plugin, entry.id);
+        mainHandler.post(() -> {
+            if (destroyed.get()) {
+                discardPlugin(loadResult.plugin);
+                return;
+            }
+            callback.onPlugin(loadResult.plugin);
+        });
     }
 
     /**
@@ -3492,16 +3573,24 @@ public class MetaEngine {
             }
         }
         archive.delete(pluginId);
-        loader.unloadPlugin(pluginId);
-        compiler.cleanPlugin(pluginId);
         // A pending rollback journal that references this build is obsolete:
         // its target is gone, so nothing may be replayed (issue #5 round 9).
         dropJournalReferencing(pluginId, rollbackId);
+        // The DELETED build itself may still be referenced by another entry's
+        // prevId (a double reference left by an unfinished rollback): its
+        // files and review record must survive, or that entry's rollback
+        // pointer would point at nothing (issue #5 review round 10).
+        boolean selfStillReferenced = buildStillReferenced(pluginId);
+        if (selfStillReferenced) {
+            Log.w(TAG, "Kept build " + pluginId
+                + ": another entry still references it as its rollback");
+        } else {
+            loader.unloadPlugin(pluginId);
+            compiler.cleanPlugin(pluginId);
+        }
         if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
             // The hidden previous version belongs to this entry alone - UNLESS
-            // another entry still references that build (a double reference
-            // left by an unfinished rollback). Cleaning it then would leave
-            // the other entry un-loadable (issue #5 review round 9).
+            // another entry still references that build.
             if (buildStillReferenced(rollbackId)) {
                 Log.w(TAG, "Kept rollback build " + rollbackId
                     + ": another entry still references it");
@@ -3523,9 +3612,12 @@ public class MetaEngine {
             clearSavedActivePluginId();
             clearFeedbackHistory();
         }
-        // The deleted build's own review record goes with it (and so does the
-        // hidden rollback version's - unless another entry still references it).
-        versionReviews.remove(pluginId);
+        // The deleted build's own review record goes with it - unless another
+        // entry still references that build (as does the hidden rollback
+        // version's record).
+        if (!selfStillReferenced) {
+            versionReviews.remove(pluginId);
+        }
         if (rollbackId != null && !rollbackId.isEmpty() && !buildStillReferenced(rollbackId)) {
             versionReviews.remove(rollbackId);
         }

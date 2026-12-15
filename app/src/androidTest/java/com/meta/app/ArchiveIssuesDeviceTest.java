@@ -1154,8 +1154,11 @@ public class ArchiveIssuesDeviceTest {
                 new com.meta.app.core.VersionReviews(context);
             com.meta.app.core.VersionReviews.Record oldRecord = reviews.get(oldId);
             assertNotNull("The replaced version keeps its own record", oldRecord);
-            assertEquals("The replaced version keeps ITS OWN approval",
-                "approved:" + hash, oldRecord.status);
+            // Its sources were replaced by the promoted revision, so its
+            // approval can no longer be re-verified: it is recorded as
+            // HISTORICAL - never as a current approval (issue #1 round 9/10).
+            assertEquals("The replaced version is recorded as historically approved",
+                "approved-historical", oldRecord.status);
             assertTrue("The replaced version is marked superseded", oldRecord.superseded);
 
             // Relaunch: the revised build must NOT be loaded from disk - it
@@ -1773,6 +1776,167 @@ public class ArchiveIssuesDeviceTest {
         } finally {
             cleanup(context, brokenId, sharedId);
             deleteCounter(context, lineage, "i5i_shared_counter");
+        }
+    }
+
+    // ---------- issue #1h: the real open entry never damages the persisted version ----------
+
+    /**
+     * The real "open -> review passes -> compile" entry (issue #1 review
+     * round 10): the pending revision is reviewed and built as a CANDIDATE
+     * under its own id, so a failed compile leaves the persisted version's
+     * DEX and its own approval record untouched and it still opens - also
+     * after a relaunch. A successful candidate is promoted and the old
+     * version stays as its hidden rollback.
+     */
+    @Test
+    public void issue1h_failedCandidateLeavesPersistedVersionIntact() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        com.meta.app.core.VersionReviews reviews = new com.meta.app.core.VersionReviews(context);
+        String suffix = runSuffix();
+        String aId = "plugin_i1ha_" + suffix;
+        String lineage = "lineage_i1h_" + suffix;
+        String aMarker = "I1HA" + suffix;
+        String bMarker = "I1HB" + suffix;
+        File aDex = new File(context.getFilesDir(), "plugins/" + aId + "/dex/classes.dex");
+        try {
+            buildDex(context, aId, lineage, okSrc(aMarker, "i1h_a_counter"));
+            String hashA = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage)).sha256;
+            archive.addFront(aId, "I1HA", "p", System.currentTimeMillis(), lineage,
+                null, "approved:" + hashA);
+            archive.setTrusted(aId, true);
+            reviews.put(aId, "approved:" + hashA, true, false);
+            setActive(context, aId, "I1HA", "p", lineage);
+
+            HostActivity host = bringUpHost();
+            waitForMarker(host, aMarker, 60_000);
+
+            // A pending revision replaces the workspace sources - with code
+            // that does NOT compile.
+            writeWorkspaceSource(context, lineage,
+                "package com.meta.plugin;\npublic class DynamicPlugin { this is not java }\n");
+            SecurityReview.autoApproveForTest = true;
+            try {
+                PluginArchive.Entry entryA = archive.find(aId);
+                assertNotNull(entryA);
+                final HostActivity openHost = host;
+                onMain(() -> openHost.switchToArchived(entryA));
+                // The candidate compile fails, so the persisted version is
+                // loaded instead and the app still opens.
+                waitForMarker(host, aMarker, 60_000);
+            } finally {
+                SecurityReview.autoApproveForTest = false;
+            }
+
+            assertTrue("A's DEX must survive the failed candidate",
+                aDex.isFile());
+            com.meta.app.core.VersionReviews.Record recordA = reviews.get(aId);
+            assertNotNull("A's own approval record must survive", recordA);
+            assertEquals("A's approval must NOT be rewritten by the candidate chain",
+                "approved:" + hashA, recordA.status);
+            PluginArchive.Entry entryAfter = archive.find(aId);
+            assertNotNull("A must still be the entry", entryAfter);
+            assertEquals("A's entry status must not be rewritten",
+                "approved:" + hashA, entryAfter.securityStatus);
+
+            // Still usable after a relaunch (the gate routes to the review
+            // again, the candidate fails again, A is loaded again).
+            HostActivity relaunched = relaunchHost(host);
+            SecurityReview.autoApproveForTest = true;
+            try {
+                waitForMarker(relaunched, aMarker, 60_000);
+            } finally {
+                SecurityReview.autoApproveForTest = false;
+            }
+
+            // --- normal success: a compilable revision is promoted ---
+            writeWorkspaceSource(context, lineage, okSrc(bMarker, "i1h_b_counter"));
+            SecurityReview.autoApproveForTest = true;
+            try {
+                PluginArchive.Entry entryA = archive.find(aId);
+                final HostActivity openHost = relaunched;
+                onMain(() -> openHost.switchToArchived(entryA));
+                waitForMarker(openHost, bMarker, 60_000);
+            } finally {
+                SecurityReview.autoApproveForTest = false;
+            }
+            // B is promoted: the entry's current id is the candidate and A is
+            // its hidden rollback.
+            PluginArchive.Entry promoted = null;
+            for (PluginArchive.Entry e : archive.list()) {
+                if (aId.equals(e.prevId)) {
+                    promoted = e;
+                    break;
+                }
+            }
+            assertNotNull("The candidate must be promoted with A as rollback", promoted);
+            org.junit.Assert.assertNull("A is no longer the entry's current id",
+                archive.find(aId));
+            assertTrue("A's DEX must stay as the hidden rollback", aDex.isFile());
+            com.meta.app.core.VersionReviews.Record recordAfter = reviews.get(aId);
+            assertNotNull(recordAfter);
+            assertTrue("A is marked superseded", recordAfter.superseded);
+        } finally {
+            SecurityReview.autoApproveForTest = false;
+            PluginArchive.Entry promoted = null;
+            for (PluginArchive.Entry e : archive.list()) {
+                if (aId.equals(e.prevId)) {
+                    promoted = e;
+                    break;
+                }
+            }
+            cleanup(context, aId, promoted != null ? promoted.id : aId);
+            reviews.remove(aId);
+            deleteCounter(context, lineage, "i1h_a_counter");
+            deleteCounter(context, lineage, "i1h_b_counter");
+        }
+    }
+
+    // ---------- issue #5j: deleting the VISIBLE shared build keeps the rollback alive ----------
+
+    /**
+     * The reverse reference case (issue #5 review round 10): A's prevId points
+     * at B while B is ALSO a visible entry. Deleting B's visible entry must
+     * keep B's files and its own review record - A must still be able to roll
+     * back to B after a PID change.
+     */
+    @Test
+    public void issue5j_deleteVisibleSharedBuildKeepsRollback() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        String suffix = runSuffix();
+        String aId = "plugin_i5ja_" + suffix;
+        String bId = "plugin_i5jb_" + suffix;
+        String lineage = "lineage_i5j_" + suffix;
+        String bMarker = "I5JB" + suffix;
+        try {
+            buildDex(context, bId, lineage, okSrc(bMarker, "i5j_b_counter"));
+            // B is a visible entry AND A's hidden rollback; A has no dex.
+            archive.addFront(bId, "I5JB", "p", System.currentTimeMillis(), lineage);
+            archive.addFront(aId, "I5JA", "p", System.currentTimeMillis(), lineage, bId);
+            setActive(context, aId, "I5JA", "p", lineage);
+
+            MetaEngine engine = new MetaEngine(context);
+            engine.deleteArchivedPlugin(bId);
+            engine.destroy();
+
+            org.junit.Assert.assertNull("B's visible entry is gone", archive.find(bId));
+            assertTrue("B's files must survive while A references them",
+                new File(context.getFilesDir(),
+                    "plugins/" + bId + "/dex/classes.dex").isFile());
+            PluginArchive.Entry aEntry = archive.find(aId);
+            assertNotNull("A must still reference B", aEntry);
+            assertEquals(bId, aEntry.prevId);
+            // The archive writes go through apply(); give the asynchronous
+            // flush time to reach disk before instrumentation tears the
+            // process down (the harness reads the on-disk state).
+            Thread.sleep(2500);
+            // State left for the external harness: after a PID change A (no
+            // dex) must roll back to B.
+        } finally {
+            // Nothing to clean here: the harness verifies the rollback first.
         }
     }
 }
