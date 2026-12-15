@@ -2272,4 +2272,95 @@ public class ArchiveIssuesDeviceTest {
         }
         file.delete();
     }
+
+    // ---------- issue #5m: a deletion whose journal cancellation cannot be persisted is ABORTED ----------
+
+    /**
+     * The real delete entry with a failing journal cancellation: the whole
+     * deletion must be aborted - entry, files, workspace/data and the active
+     * pointer stay exactly as they are - so the old journal can never
+     * resurrect the build over deleted data (issue #5 review round 13). The
+     * seed leaves the state for the harness to verify after a PID change.
+     */
+    @Test
+    public void issue5m_seedDeleteAbortedWhenJournalCannotBeCancelled() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        // Created BEFORE the journal exists, so its constructor cannot replay it.
+        MetaEngine deleter = new MetaEngine(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i5")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i5mcur_" + suffix;
+        String aId = "plugin_i5ma_" + suffix;
+        String bId = "plugin_i5mb_" + suffix;
+        String curLineage = "lineage_i5mcur_" + suffix;
+        String aLineage = "lineage_i5ma_" + suffix;
+        String bLineage = "lineage_i5mb_" + suffix;
+        String curMarker = "I5MCUR" + suffix;
+        String bMarker = "I5MB" + suffix;
+        String bCounter = "i5m_b_counter";
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i5m_cur_counter"));
+        buildDex(context, bId, bLineage, okSrc(bMarker, bCounter));
+        archive.addFront(bId, "I5MB", "p", System.currentTimeMillis(), bLineage);
+        archive.addFront(aId, "I5MA", "p", System.currentTimeMillis(), aLineage, bId);
+        archive.addFront(curId, "I5MCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I5MCur", "p", curLineage);
+        PluginArchive.Entry aEntry = archive.find(aId);
+        assertNotNull(aEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+
+        // 1. The rollback mounts (archive committed: B is the entry now) but
+        //    the ACTIVE write fails -> the journal still needs its repair.
+        MetaEngine.failActiveWriteForTest = true;
+        try {
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(aEntry));
+            waitForMarker(host, bMarker, 60_000);
+            waitFor(() -> counterValue(context, aLineage, bCounter) >= 1,
+                15_000, "rollback build really mounted");
+        } finally {
+            MetaEngine.failActiveWriteForTest = false;
+        }
+        assertNotNull("The journal must be on disk",
+            activePrefs(context).getString("pending_rollback_commit", null));
+
+        // 2. A data marker for the entry's (last) lineage.
+        File marker = new File(new File(context.getFilesDir(),
+            "plugin_data/" + aLineage), "i5m_data_marker");
+        marker.getParentFile().mkdirs();
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write("marker".getBytes("UTF-8"));
+        }
+
+        // 3. The REAL delete entry with a failing journal cancellation.
+        boolean deleted;
+        MetaEngine.failJournalClearForTest = true;
+        try {
+            deleted = deleter.deleteArchivedPlugin(bId);
+        } finally {
+            MetaEngine.failJournalClearForTest = false;
+        }
+        org.junit.Assert.assertFalse("The deletion must be aborted", deleted);
+        assertNotNull("B's entry must survive", archive.find(bId));
+        assertTrue("B's DEX must survive", new File(context.getFilesDir(),
+            "plugins/" + bId + "/dex/classes.dex").isFile());
+        assertTrue("The data marker must survive", marker.isFile());
+        assertNotNull("The journal must survive",
+            activePrefs(context).getString("pending_rollback_commit", null));
+        assertEquals("The active pointer must be untouched",
+            curId, activePrefs(context).getString("active_plugin_id", ""));
+        deleter.destroy();
+        // The archive write goes through apply(): let it reach disk.
+        Thread.sleep(2500);
+        // State left for the external harness: after a PID change the journal
+        // must still repair the active pointer, with B and its data intact.
+    }
 }

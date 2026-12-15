@@ -3604,16 +3604,44 @@ public class MetaEngine {
      * Deletes an app from the archive and its on-disk files. If the deleted
      * app is the active one, the active state is cleared as well - the host
      * is expected to reset its UI in that case.
+     *
+     * @return false when the deletion was ABORTED because a pending rollback
+     *         journal could not be cancelled durably - NOTHING changes then:
+     *         the entry, its files, its workspace/data and the active pointer
+     *         all stay exactly as they are (issue #5 review round 13)
      */
-    public void deleteArchivedPlugin(String pluginId) {
+    public boolean deleteArchivedPlugin(String pluginId) {
         if (pluginId == null || pluginId.trim().isEmpty()) {
-            return;
+            return false;
         }
         // Capture the lineage before the entry is gone: when no other archive
         // entry shares it, the app's workspace and data directories go too.
         PluginArchive.Entry entry = archive.find(pluginId);
         String lineage = entry != null ? entry.lineage : null;
         String rollbackId = entry != null ? entry.prevId : null;
+        // Which builds would really be removed? A build another entry still
+        // references (as id or prevId) stays.
+        boolean selfWillBeRemoved = !isReferencedByOtherEntry(pluginId, pluginId);
+        boolean rollbackWillBeRemoved = rollbackId != null && !rollbackId.isEmpty()
+            && !rollbackId.equals(pluginId)
+            && !isReferencedByOtherEntry(rollbackId, pluginId);
+        // A pending rollback journal that targets a build we are about to remove
+        // must be cancelled DURABLY BEFORE anything changes: otherwise the old
+        // journal could match the sequence again and resurrect the build over
+        // deleted data. When the cancellation cannot be persisted the WHOLE
+        // deletion is aborted (issue #5 review rounds 12/13).
+        boolean journalCancelled = true;
+        if (selfWillBeRemoved) {
+            journalCancelled &= dropJournalReferencing(pluginId);
+        }
+        if (rollbackWillBeRemoved) {
+            journalCancelled &= dropJournalReferencing(rollbackId);
+        }
+        if (!journalCancelled) {
+            Log.e(TAG, "Rollback journal could not be cancelled - deletion of "
+                + pluginId + " ABORTED, nothing changed");
+            return false;
+        }
         // A persisted task pointing at the deleted app must not survive:
         // resuming it would write into the deleted workspace and re-register
         // a deleted app when it finishes.
@@ -3635,36 +3663,13 @@ public class MetaEngine {
                 feedbackReplacementId = null;
             }
         }
-        // Which builds will really be removed? A build another entry still
-        // references (as id or prevId) stays.
-        boolean selfWillBeRemoved = !isReferencedByOtherEntry(pluginId, pluginId);
-        boolean rollbackWillBeRemoved = rollbackId != null && !rollbackId.isEmpty()
-            && !rollbackId.equals(pluginId)
-            && !isReferencedByOtherEntry(rollbackId, pluginId);
-        // A pending rollback journal that targets a build we are about to remove
-        // must be cancelled DURABLY BEFORE the files go: a process exit in
-        // between would otherwise leave a journal whose target has no DEX, and
-        // the replay would register a hollow shell (issue #5 review round 12).
-        boolean journalCancelled = true;
-        if (selfWillBeRemoved) {
-            journalCancelled &= dropJournalReferencing(pluginId);
-        }
-        if (rollbackWillBeRemoved) {
-            journalCancelled &= dropJournalReferencing(rollbackId);
-        }
-        if (!journalCancelled) {
-            Log.e(TAG, "Rollback journal could not be cancelled - keeping the "
-                + "target files so the transaction stays replayable");
-            selfWillBeRemoved = false;
-            rollbackWillBeRemoved = false;
-        }
         archive.delete(pluginId);
         if (selfWillBeRemoved) {
             loader.unloadPlugin(pluginId);
             compiler.cleanPlugin(pluginId);
         } else {
-            Log.w(TAG, "Kept build " + pluginId + " (still referenced by another "
-                + "entry, or its journal could not be cancelled)");
+            Log.w(TAG, "Kept build " + pluginId
+                + ": another entry still references it as its rollback");
         }
         if (rollbackId != null && !rollbackId.isEmpty() && !rollbackId.equals(pluginId)) {
             if (rollbackWillBeRemoved) {
@@ -3672,7 +3677,8 @@ public class MetaEngine {
                 compiler.cleanPlugin(rollbackId);
                 Log.i(TAG, "Deleted hidden rollback: " + rollbackId);
             } else {
-                Log.w(TAG, "Kept rollback build " + rollbackId);
+                Log.w(TAG, "Kept rollback build " + rollbackId
+                    + ": another entry still references it");
             }
         }
         if (lineage != null && !lineage.isEmpty() && !lineageStillReferenced(lineage)) {
@@ -3701,6 +3707,7 @@ public class MetaEngine {
         // journal. Deleting an unrelated entry must not make a still-needed
         // active repair disappear (issue #5 review round 9).
         Log.i(TAG, "Deleted plugin: " + pluginId + " wasActive=" + wasActive);
+        return true;
     }
 
     /** Whether any archive entry still references this build (as id or prevId). */

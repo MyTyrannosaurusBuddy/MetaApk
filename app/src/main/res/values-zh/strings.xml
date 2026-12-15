@@ -121,6 +121,7 @@
     <string name="status_plugin_error">❌ %1$s</string>
     <string name="status_plugin_runtime_error">❌ 插件运行出错，正在修正…</string>
     <string name="status_switch_failed">应用启动失败：%1$s</string>
+    <string name="status_delete_aborted">删除已取消：有一项未完成的应用修复无法安全中止。没有删除任何内容，请重试。</string>
     <string name="status_switch_rollback">应用启动失败，已回到上一个应用</string>
     <string name="import_trust_title">运行分享的代码？</string>
     <string name="import_trust_message">此应用来自他人分享，将在 MetaApk 内运行（同一进程，没有系统级隔离）。运行前会进行模型安全审查，但审查不能替代系统沙箱。请只运行你信任来源的应用。</string>

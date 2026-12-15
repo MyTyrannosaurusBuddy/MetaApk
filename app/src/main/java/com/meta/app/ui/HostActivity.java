@@ -1174,6 +1174,14 @@ public class HostActivity extends AppCompatActivity
         }
         boolean wasActive = metaEngine != null
             && entry.id.equals(metaEngine.getActivePluginId());
+        if (metaEngine != null && !metaEngine.deleteArchivedPlugin(entry.id)) {
+            // The deletion was ABORTED (a pending rollback journal could not be
+            // cancelled durably): nothing changed, so the UI must stay as it
+            // is (issue #5 review round 13).
+            toast(R.string.status_delete_aborted);
+            setStatusText(getString(R.string.status_delete_aborted), R.color.error);
+            return;
+        }
         if (wasActive) {
             if (injector != null) {
                 injector.destroy();
@@ -1184,9 +1192,6 @@ public class HostActivity extends AppCompatActivity
             }
             titleText.setText(R.string.title_meta_app);
             applyNewAppMode();
-        }
-        if (metaEngine != null) {
-            metaEngine.deleteArchivedPlugin(entry.id);
         }
         // A launcher shortcut pinned for this app must not stay active: it
         // would open a deleted app forever. Pin ids are one-shot, so find

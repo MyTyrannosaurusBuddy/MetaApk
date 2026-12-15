@@ -122,6 +122,7 @@
     <string name="status_plugin_error">❌ %1$s</string>
     <string name="status_plugin_runtime_error">❌ Plugin runtime error, fixing…</string>
     <string name="status_switch_failed">The app failed to start: %1$s</string>
+    <string name="status_delete_aborted">Delete cancelled: a pending app repair could not be stopped safely. Nothing was deleted — try again.</string>
     <string name="status_switch_rollback">The app failed to start — you\'re back on the previous app</string>
     <string name="import_trust_title">Run shared code?</string>
     <string name="import_trust_message">This app was shared by someone else and will run inside MetaApk (same process, no system isolation). A model security review runs before it starts — that review is not a system sandbox. Only run apps from sources you trust.</string>
