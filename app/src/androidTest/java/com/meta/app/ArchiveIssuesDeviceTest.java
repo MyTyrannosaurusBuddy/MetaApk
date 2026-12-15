@@ -135,6 +135,69 @@ public class ArchiveIssuesDeviceTest {
             .delete();
     }
 
+    /**
+     * A plugin that leaves a trace in its CONSTRUCTOR and in getTitle() -
+     * both run inside PluginLoader.loadPlugin, before any UI attach. The
+     * trace lands in java.io.tmpdir, which the plugin can reach without a
+     * Context.
+     */
+    private static String ctorProbeSrc(String marker, String counterFile) {
+        return ""
+            + "package com.meta.plugin;\n"
+            + "import android.content.Context;\n"
+            + "import android.view.ViewGroup;\n"
+            + "import android.widget.TextView;\n"
+            + "import com.meta.app.core.PluginContract;\n"
+            + "import com.meta.app.bridge.ApiBridge;\n"
+            + "public class DynamicPlugin implements PluginContract {\n"
+            + "    private static void touch(String where) {\n"
+            + "        try {\n"
+            + "            java.io.File dir = new java.io.File(\n"
+            + "                System.getProperty(\"java.io.tmpdir\"));\n"
+            + "            java.io.FileOutputStream out = new java.io.FileOutputStream(\n"
+            + "                new java.io.File(dir, \"" + counterFile + "\"), true);\n"
+            + "            out.write((where + \"\\n\").getBytes(\"UTF-8\"));\n"
+            + "            out.close();\n"
+            + "        } catch (Exception ignored) {}\n"
+            + "    }\n"
+            + "    public DynamicPlugin() { touch(\"constructor\"); }\n"
+            + "    public String getTitle() { touch(\"getTitle\"); return \"T:" + marker + "\"; }\n"
+            + "    public void onCreate(Context c, ViewGroup container, ApiBridge bridge) {\n"
+            + "        TextView tv = new TextView(c);\n"
+            + "        tv.setText(\"" + marker + "\");\n"
+            + "        container.addView(tv);\n"
+            + "    }\n"
+            + "    public void onDestroy() {}\n"
+            + "}\n";
+    }
+
+    /** How often the constructor-probe fixture has been instantiated. */
+    private static int probeTouches(String counterFile) throws Exception {
+        File counter = new File(System.getProperty("java.io.tmpdir"), counterFile);
+        if (!counter.isFile()) {
+            return 0;
+        }
+        int lines = 0;
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.FileReader(counter))) {
+            while (reader.readLine() != null) {
+                lines++;
+            }
+        }
+        return lines;
+    }
+
+    /** Writes the plugin source into a lineage workspace (no compile). */
+    private static void writeWorkspaceSource(Context context, String lineage, String source)
+        throws Exception {
+        Workspace workspace = Workspace.forLineage(context, lineage);
+        File src = new File(workspace.getSrcDir(), "DynamicPlugin.java");
+        src.getParentFile().mkdirs();
+        try (FileOutputStream out = new FileOutputStream(src)) {
+            out.write(source.getBytes("UTF-8"));
+        }
+    }
+
     /** Compiles source into the lineage workspace and dexes it under plugins/<id>/. */
     private static void buildDex(Context context, String pluginId, String lineage, String source)
         throws Exception {
@@ -1330,5 +1393,174 @@ public class ArchiveIssuesDeviceTest {
             deleteCounter(context, tgtLineage, "i1e_tgt_counter");
             deleteCounter(context, tgtLineage, prevCounter);
         }
+    }
+
+    // ---------- issue #1f: no instantiation before the FIRST review, on either build path ----------
+
+    /**
+     * Imported code that has not passed its first model review must never be
+     * INSTANTIATED - PluginLoader.loadPlugin runs the constructor and
+     * getTitle() before any UI attach, so gating only the attach is too late
+     * (issue #1 review round 8). Both build paths are covered: a fresh build
+     * and a compile-cache hit (the cache is primed while the app is still
+     * local, then the app is flipped to imported+pending). After an approval
+     * the normal path loads again.
+     */
+    @Test
+    public void issue1f_noInstantiationBeforeFirstReview() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        MetaEngine engine = new MetaEngine(context);
+        String suffix = runSuffix();
+        String entry1 = "plugin_i1f1_" + suffix;
+        String lineage1 = "lineage_i1f1_" + suffix;
+        String counter1 = "i1f_probe1_" + suffix;
+        String entry2 = "plugin_i1f2_" + suffix;
+        String lineage2 = "lineage_i1f2_" + suffix;
+        String counter2 = "i1f_probe2_" + suffix;
+        try {
+            // --- fresh build path: imported, never reviewed ---
+            writeWorkspaceSource(context, lineage1, ctorProbeSrc("I1F1" + suffix, counter1));
+            archive.addFront(entry1, "I1FOne", "p", System.currentTimeMillis(), lineage1,
+                null, "pending");
+            String err1 = engine.buildWorkspaceForTest(lineage1);
+            assertNotNull("The fresh build must be refused before instantiation", err1);
+            assertTrue("The refusal must point at the review: " + err1,
+                err1.contains("review"));
+            assertEquals("Nothing may be instantiated", 0, probeTouches(counter1));
+
+            // --- compile-cache hit path: prime while local, then flip ---
+            writeWorkspaceSource(context, lineage2, ctorProbeSrc("I1F2" + suffix, counter2));
+            archive.addFront(entry2, "I1FTwo", "p", System.currentTimeMillis(), lineage2);
+            String priming = engine.buildWorkspaceForTest(lineage2);
+            org.junit.Assert.assertNull("The priming build must succeed: " + priming, priming);
+            int afterPriming = probeTouches(counter2);
+            assertTrue("The priming build instantiates (constructor + getTitle)",
+                afterPriming >= 2);
+            archive.setSecurityStatus(entry2, "pending");
+            String err2 = engine.buildWorkspaceForTest(lineage2);
+            assertNotNull("The cache-hit build must be refused as well", err2);
+            assertEquals("No new instantiation on the cache-hit path",
+                afterPriming, probeTouches(counter2));
+
+            // --- after the approval the normal path loads again ---
+            String hash = SecurityReview.collectSources(
+                Workspace.forLineage(context, lineage2)).sha256;
+            archive.setSecurityStatus(entry2, "approved:" + hash);
+            String afterApproval = engine.buildWorkspaceForTest(lineage2);
+            org.junit.Assert.assertNull("After the approval the build loads: " + afterApproval,
+                afterApproval);
+            assertTrue("The approved build instantiates again",
+                probeTouches(counter2) > afterPriming);
+        } finally {
+            engine.destroy();
+            cleanup(context, entry1, entry2);
+            new File(System.getProperty("java.io.tmpdir"), counter1).delete();
+            new File(System.getProperty("java.io.tmpdir"), counter2).delete();
+        }
+    }
+
+    // ---------- issue #5f/g: a stale journal must not overwrite a later successful operation ----------
+
+    private static final int STALE_ACTIVE_WRITE_FAILS = 1;
+    private static final int STALE_ARCHIVE_WRITE_FAILS = 2;
+
+    /**
+     * A rollback commit that failed leaves a journal behind; the host is not
+     * told and the user can still switch to another app. That later SUCCESSFUL
+     * operation must not be overwritten by the old journal on the next start
+     * (issue #5 review round 8): the persisted transaction sequence tells the
+     * replay that the journal has been superseded.
+     */
+    private void seedStaleJournalThenSwitch(int mode, String tag) throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        PluginArchive archive = new PluginArchive(context);
+        MetaEngine cleaner = new MetaEngine(context);
+        for (PluginArchive.Entry stale : archive.list()) {
+            if (stale.id != null && stale.id.startsWith("plugin_i5")) {
+                cleaner.deleteArchivedPlugin(stale.id);
+            }
+        }
+        cleaner.destroy();
+        String suffix = runSuffix();
+        String curId = "plugin_i5fcur_" + tag + suffix;
+        String tgtId = "plugin_i5ftgt_" + tag + suffix;
+        String prevId = "plugin_i5fprev_" + tag + suffix;
+        String goodId = "plugin_i5fgood_" + tag + suffix;
+        String curLineage = "lineage_i5fcur_" + tag + suffix;
+        String tgtLineage = "lineage_i5ftgt_" + tag + suffix;
+        String prevLineage = "lineage_i5fprev_" + tag + suffix;
+        String goodLineage = "lineage_i5fgood_" + tag + suffix;
+        String curMarker = "I5FCUR" + tag + suffix;
+        String prevMarker = "I5FPREV" + tag + suffix;
+        String goodMarker = "I5FGOOD" + tag + suffix;
+        String prevCounter = "i5f_prev_counter_" + tag;
+        buildDex(context, curId, curLineage, okSrc(curMarker, "i5f_cur_counter_" + tag));
+        buildDex(context, tgtId, tgtLineage,
+            okSrc("I5FTGT" + tag + suffix, "i5f_tgt_counter_" + tag));
+        buildDex(context, prevId, prevLineage, okSrc(prevMarker, prevCounter));
+        buildDex(context, goodId, goodLineage, okSrc(goodMarker, "i5f_good_counter_" + tag));
+        String hash = SecurityReview.collectSources(
+            Workspace.forLineage(context, tgtLineage)).sha256;
+        String prevHash = SecurityReview.collectSources(
+            Workspace.forLineage(context, prevLineage)).sha256;
+        new com.meta.app.core.VersionReviews(context)
+            .put(prevId, "approved:" + prevHash, true, true);
+        File tgtDex = new File(context.getFilesDir(),
+            "plugins/" + tgtId + "/dex/classes.dex");
+        assertTrue("tgt dex must exist before corruption", tgtDex.isFile());
+        assertTrue("tgt dex deletion failed", tgtDex.delete());
+        archive.addFront(tgtId, "I5FTgt", "p", System.currentTimeMillis(), tgtLineage,
+            prevId, "approved:" + hash);
+        archive.setTrusted(tgtId, true);
+        archive.addFront(goodId, "I5FGood", "p", System.currentTimeMillis(), goodLineage);
+        archive.addFront(curId, "I5FCur", "p", System.currentTimeMillis(), curLineage);
+        setActive(context, curId, "I5FCur", "p", curLineage);
+        PluginArchive.Entry tgtEntry = archive.find(tgtId);
+        PluginArchive.Entry goodEntry = archive.find(goodId);
+        assertNotNull(tgtEntry);
+        assertNotNull(goodEntry);
+
+        HostActivity host = bringUpHost();
+        waitForMarker(host, curMarker, 60_000);
+
+        // 1. The rollback commit fails on the injected write -> journal kept.
+        MetaEngine.failActiveWriteForTest = mode == STALE_ACTIVE_WRITE_FAILS;
+        PluginArchive.failCommitRollbackForTest = mode == STALE_ARCHIVE_WRITE_FAILS;
+        try {
+            final HostActivity switchHost = host;
+            onMain(() -> switchHost.switchToArchived(tgtEntry));
+            waitForMarker(host, prevMarker, 60_000);
+            waitFor(() -> counterValue(context, tgtLineage, prevCounter) >= 1,
+                15_000, "rollback version really mounted");
+        } finally {
+            MetaEngine.failActiveWriteForTest = false;
+            PluginArchive.failCommitRollbackForTest = false;
+        }
+        assertNotNull("The unfinished journal must be on disk",
+            activePrefs(context).getString("pending_rollback_commit", null));
+
+        // 2. WITHOUT a restart the user switches to another app - and it
+        //    SUCCEEDS, which supersedes the journal.
+        final HostActivity secondHost = host;
+        onMain(() -> secondHost.switchToArchived(goodEntry));
+        waitForMarker(host, goodMarker, 60_000);
+        waitFor(() -> goodId.equals(
+                activePrefs(context).getString("active_plugin_id", "")),
+            15_000, "the later switch is persisted");
+        assertNotNull("The stale journal is still on disk (nobody cleared it)",
+            activePrefs(context).getString("pending_rollback_commit", null));
+        // State left in place for the external harness: after a PID change the
+        // stale journal must NOT roll the active pointer back.
+    }
+
+    @Test
+    public void issue5f_seedStaleJournalAfterActiveWriteFails() throws Exception {
+        seedStaleJournalThenSwitch(STALE_ACTIVE_WRITE_FAILS, "f");
+    }
+
+    @Test
+    public void issue5g_seedStaleJournalAfterArchiveWriteFails() throws Exception {
+        seedStaleJournalThenSwitch(STALE_ARCHIVE_WRITE_FAILS, "g");
     }
 }

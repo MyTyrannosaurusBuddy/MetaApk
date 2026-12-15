@@ -43,6 +43,13 @@ public class MetaEngine {
     private static final String KEY_ACTIVE_PLUGIN_LINEAGE = "active_plugin_lineage";
     /** Durable intent for an interrupted rollback commit (issue #5). */
     private static final String KEY_PENDING_ROLLBACK = "pending_rollback_commit";
+    /**
+     * Persisted transaction sequence: bumped by every successful operation
+     * that rewrites the active pointer or the archive, so an unfinished
+     * journal can tell whether a later operation has superseded it (issue #5
+     * review round 8).
+     */
+    private static final String KEY_TX_SEQ = "tx_seq";
     private static final String PENDING_TASK_PREFS = "meta_pending_task";
     private static final String KEY_PENDING_TASK = "task";
     /** Imported code that has NEVER passed the model review: no load path may run it. */
@@ -1023,6 +1030,16 @@ public class MetaEngine {
     private BuildOutcome buildWorkspace(AgentRun run) {
         Workspace workspace = run.workspace;
         if (isAgentAborted(run)) return BuildOutcome.aborted();
+        // Imported code that has NOT passed its first model review must never
+        // be INSTANTIATED: the loader runs the constructor and getTitle()
+        // before any UI attach, so a gate at attach time is too late. This
+        // check sits above BOTH build paths - the compile-cache hit and the
+        // fresh build (issue #1 review round 8).
+        String foreignBlock = foreignBuildBlock(workspace);
+        if (foreignBlock != null) {
+            Log.w(TAG, "Build refused before instantiation: " + foreignBlock);
+            return BuildOutcome.failed(foreignBlock);
+        }
         cleanupStaleAttempt();
         // Compile cache: when the workspace sources are byte-identical to the
         // last successful build, reuse its dex instead of running ECJ+D8 again
@@ -1825,7 +1842,7 @@ public class MetaEngine {
             String restoredStatus = ownVersionStatus(pluginId);
             if (!writeRollbackJournal(new RollbackJournal(rollbackRemovedId, pluginId,
                     activePluginTitle, activePluginPrompt, activePluginLineage,
-                    restoredStatus, rollbackTrusted))) {
+                    restoredStatus, rollbackTrusted, readTxSeq()))) {
                 Log.e(TAG, "Rollback journal not durable - archive left untouched");
                 return;
             }
@@ -1937,6 +1954,77 @@ public class MetaEngine {
                 callback.onPlugin(plugin);
             }
         });
+    }
+
+    /**
+     * Whether an agent build may instantiate the code in this workspace.
+     *
+     * <p>Imported code that has NOT passed its FIRST model review must never
+     * be instantiated - neither by the compile-cache hit nor by a fresh
+     * build: {@code PluginLoader.loadPlugin} runs the plugin constructor and
+     * {@code getTitle()} before any UI attach, so gating only the attach is
+     * too late (issue #1 review round 8). Once the app has an approved
+     * version, in-session builds are model-generated code under the user's
+     * own prompting; the persisted version still needs its OWN approval
+     * before the next load (see mayLoadVersion).
+     *
+     * @return null when the build may proceed, otherwise the reason
+     */
+    private String foreignBuildBlock(Workspace workspace) {
+        String lineage = workspace.getRoot().getName();
+        PluginArchive.Entry owner = null;
+        for (PluginArchive.Entry entry : archive.list()) {
+            if (lineage.equals(entry.lineage)) {
+                owner = entry;
+                break;
+            }
+        }
+        if (owner == null || !appIsImported(owner)) {
+            return null;
+        }
+        if (hasApprovedVersion(owner)) {
+            return null;
+        }
+        return "Imported code has not passed the model security review yet; "
+            + "it must be reviewed before it can be built and run.";
+    }
+
+    /** Whether any version of this app carries an approval (its first review passed). */
+    private boolean hasApprovedVersion(PluginArchive.Entry entry) {
+        if (entry.securityStatus != null && entry.securityStatus.startsWith("approved:")) {
+            return true;
+        }
+        String[] ids = {entry.id, entry.prevId};
+        for (String id : ids) {
+            if (id == null || id.isEmpty()) {
+                continue;
+            }
+            VersionReviews.Record record = versionReviews.get(id);
+            if (record != null && record.status != null
+                    && record.status.startsWith("approved:")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Test seam (device tests only): runs the agent build path (compile-cache
+     * hit or fresh build) over a workspace and reports the build error, or
+     * null on success. Production never calls this.
+     */
+    public String buildWorkspaceForTest(String lineage) {
+        Workspace workspace = Workspace.forLineage(context, lineage);
+        AgentRun run = new AgentRun(workspace, new ArrayList<>(), null,
+            new File(context.getFilesDir(), "agent_sessions/" + lineage + ".json"),
+            new Callback() {
+                @Override public void onStatusUpdate(String status) { }
+                @Override public void onPlugin(PluginContract plugin) { }
+                @Override public void onError(String message) { }
+            });
+        currentAgentRun = run;
+        BuildOutcome outcome = buildWorkspace(run);
+        return outcome.error;
     }
 
     private boolean isArchived(String pluginId) {
@@ -2052,11 +2140,19 @@ public class MetaEngine {
         String lineage;
         String security;
         boolean trusted;
+        /**
+         * The persisted transaction sequence at the moment the journal was
+         * written (issue #5 review round 8). Every successful operation that
+         * rewrites the archive or the active pointer bumps the sequence, so a
+         * journal whose sequence no longer matches has been SUPERSEDED by a
+         * later successful operation and must not be replayed over it.
+         */
+        long txSeq;
 
         RollbackJournal() {}
 
         RollbackJournal(String removedId, String restoredId, String title, String prompt,
-                        String lineage, String security, boolean trusted) {
+                        String lineage, String security, boolean trusted, long txSeq) {
             this.removedId = removedId;
             this.restoredId = restoredId;
             this.title = title;
@@ -2064,6 +2160,7 @@ public class MetaEngine {
             this.lineage = lineage;
             this.security = security;
             this.trusted = trusted;
+            this.txSeq = txSeq;
         }
     }
 
@@ -2114,6 +2211,18 @@ public class MetaEngine {
             return;
         }
         if (journal == null || journal.restoredId == null || journal.restoredId.isEmpty()) {
+            clearRollbackJournal();
+            return;
+        }
+        // An unfinished journal must never overwrite a LATER successful
+        // operation (issue #5 review round 8): every successful rewrite of the
+        // active pointer or the archive bumps the persisted sequence, so a
+        // journal whose sequence no longer matches has been superseded.
+        long currentSeq = readTxSeq();
+        if (journal.txSeq != currentSeq) {
+            Log.w(TAG, "Rollback journal superseded by a later committed operation "
+                + "(journal seq=" + journal.txSeq + ", current=" + currentSeq
+                + ") - discarded without replay");
             clearRollbackJournal();
             return;
         }
@@ -2800,14 +2909,34 @@ public class MetaEngine {
             Log.e(TAG, "FAULT-INJECTION: active pointer write failed");
             return false;
         }
+        // The transaction sequence is bumped in the SAME commit as the pointer:
+        // a successful active write is exactly what supersedes an unfinished
+        // rollback journal (issue #5 review round 8).
+        long nextSeq = readTxSeq() + 1;
         boolean success = pluginPrefs.edit()
             .putString(KEY_ACTIVE_PLUGIN_ID, pluginId)
             .putString(KEY_ACTIVE_PLUGIN_PROMPT, userIntent == null ? "" : userIntent)
             .putString(KEY_ACTIVE_PLUGIN_TITLE, title == null ? "" : title)
             .putString(KEY_ACTIVE_PLUGIN_LINEAGE, lineage == null ? "" : lineage)
+            .putLong(KEY_TX_SEQ, nextSeq)
             .commit();
-        Log.i(TAG, "Persist active plugin full id=" + pluginId + " success=" + success);
+        Log.i(TAG, "Persist active plugin full id=" + pluginId + " seq=" + nextSeq
+            + " success=" + success);
         return success;
+    }
+
+    /** The persisted transaction sequence (0 when nothing has been committed yet). */
+    private long readTxSeq() {
+        return pluginPrefs.getLong(KEY_TX_SEQ, 0L);
+    }
+
+    /** Bumps the transaction sequence for an archive rewrite without an active write. */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private void bumpTxSeq() {
+        long next = readTxSeq() + 1;
+        // commit() is intentional: the sequence must be durable before any
+        // later journal replay reads it.
+        pluginPrefs.edit().putLong(KEY_TX_SEQ, next).commit();
     }
 
     private void clearSavedActivePluginId() {
@@ -3334,6 +3463,8 @@ public class MetaEngine {
         if (rollbackId != null && !rollbackId.isEmpty()) {
             versionReviews.remove(rollbackId);
         }
+        // The archive was rewritten: a pending rollback journal is superseded.
+        bumpTxSeq();
         Log.i(TAG, "Deleted plugin: " + pluginId + " wasActive=" + wasActive);
     }
 
